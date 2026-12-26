@@ -1,0 +1,24 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+
+# Local backups & logs
+backup/
+*.log
+npm-debug.log*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.env
+.env.*
+
+# Internal planning / handoff docs (contain local paths)
+PROJECT_STATUS.md
+SPEC.md
+ag_handoff_phase1.txt
+ag_prompt_phase1.txt

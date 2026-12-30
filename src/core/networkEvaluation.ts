@@ -5,7 +5,7 @@ import {
   VEHICLE_SPECS,
 } from '../config/parameters';
 import { computeChainAlignment, getStageEndpoints } from './draftNetwork';
-import { computeNeedBasedBenefits, evaluateDesign } from './evaluation';
+import { computeNeedBasedBenefits, computeVehicleSpeedKmh, evaluateDesign } from './evaluation';
 import { evaluateStructures } from './structures';
 import type {
   AlignmentResult,
@@ -212,6 +212,7 @@ interface DirectedEdge {
   segIdx: number;
   lengthM: number;
   travelTimeMin: number;
+  vehicleTimeMin: Record<VehicleType, number>;
   capacityVehPerHour: number;
   laneSpec: LaneSpecId;
   isOneWay: boolean;
@@ -354,6 +355,7 @@ export function evaluateRoadNetwork(
 
       const adjBreakdown: SegmentCostBreakdown = {
         ...b,
+        chainId: chain.id,
         constructionCostM: incrementalConstructM,
         totalCostM: incrementalConstructM + b.maintenanceCost30yM,
       };
@@ -362,8 +364,48 @@ export function evaluateRoadNetwork(
       totalMaintenanceCost30yM += b.maintenanceCost30yM;
       totalLengthM += b.lengthM;
 
-      // 土工の切盛高さチェック（最も切盛が大きい実測点の座標を付与）
+      const firstSample = alignment.samples.find((s) => s.segmentIndex === si) ?? null;
+      const laneSpecObj = LANE_SPECS[seg.laneSpec];
+      const laneStdOk =
+        b.minRadiusM >= laneSpecObj.minRadiusM && b.maxAbsGradePct <= laneSpecObj.maxGradePct;
+
+      if (!laneStdOk) {
+        const parts: string[] = [];
+        if (b.minRadiusM < laneSpecObj.minRadiusM) {
+          parts.push(`R${b.minRadiusM.toFixed(0)}m/最小${laneSpecObj.minRadiusM}m`);
+        }
+        if (b.maxAbsGradePct > laneSpecObj.maxGradePct) {
+          parts.push(`勾配${b.maxAbsGradePct.toFixed(1)}%/上限${laneSpecObj.maxGradePct}%`);
+        }
+        violations.push({
+          id: `std-c${ci}-s${si}`,
+          kind: 'road_standard_warning',
+          severity: 'warning',
+          chainId: chain.id,
+          segmentIndex: si,
+          stationM: firstSample?.stationM ?? null,
+          x: firstSample?.x ?? null,
+          y: firstSample?.y ?? null,
+          message: `区間${si + 1}: ${laneSpecObj.shortLabel}の基準外（${parts.join('・')}）・速度低下`,
+        });
+      }
+
+      // 海上土工禁止・海上トンネル土被り不足・土工切盛上限チェック
       if (seg.structureType === 'earthwork') {
+        if (b.hasSeaSample) {
+          anyEarthworkHeightExceeded = true;
+          violations.push({
+            id: `sea-earth-c${ci}-s${si}`,
+            kind: 'sea_earthwork_forbidden',
+            severity: 'error',
+            chainId: chain.id,
+            segmentIndex: si,
+            stationM: firstSample?.stationM ?? null,
+            x: firstSample?.x ?? null,
+            y: firstSample?.y ?? null,
+            message: `区間${si + 1}: 海上は土工で建設できません（橋梁または海底トンネルに変更してください）`,
+          });
+        }
         if (
           b.maxFillClearanceM > STRUCTURE_PARAMS.maxEarthworkFillM ||
           b.maxCutDepthM > STRUCTURE_PARAMS.maxEarthworkCutM
@@ -392,25 +434,117 @@ export function evaluateRoadNetwork(
             y: worstY,
             message: `区間${si + 1}: 土工の切盛高さ上限超過（盛${b.maxFillClearanceM.toFixed(1)}m / 切${b.maxCutDepthM.toFixed(1)}m）`,
           });
+        } else if (
+          b.maxFillClearanceM > STRUCTURE_PARAMS.warnEarthworkFillM ||
+          b.maxCutDepthM > STRUCTURE_PARAMS.warnEarthworkCutM
+        ) {
+          violations.push({
+            id: `struct-earth-c${ci}-s${si}`,
+            kind: 'structure_mismatch',
+            severity: 'warning',
+            chainId: chain.id,
+            segmentIndex: si,
+            stationM: firstSample?.stationM ?? null,
+            x: firstSample?.x ?? null,
+            y: firstSample?.y ?? null,
+            message: `区間${si + 1}: 高盛土・長大切土（盛${b.maxFillClearanceM.toFixed(1)}m / 切${b.maxCutDepthM.toFixed(1)}m・対策費増）`,
+          });
+        }
+      } else if (seg.structureType === 'bridge') {
+        if (b.maxCutDepthM > Math.abs(STRUCTURE_PARAMS.bridgeBelowGroundWarnM)) {
+          violations.push({
+            id: `struct-bridge-c${ci}-s${si}`,
+            kind: 'structure_mismatch',
+            severity: 'warning',
+            chainId: chain.id,
+            segmentIndex: si,
+            stationM: firstSample?.stationM ?? null,
+            x: firstSample?.x ?? null,
+            y: firstSample?.y ?? null,
+            message: `区間${si + 1}: 橋梁が地中に埋まっています（-${b.maxCutDepthM.toFixed(1)}m）`,
+          });
+        }
+      } else if (seg.structureType === 'tunnel') {
+        if (b.hasSeaSample && b.maxFillClearanceM > -5.0) {
+          anyEarthworkHeightExceeded = true;
+          violations.push({
+            id: `sea-tunnel-cover-c${ci}-s${si}`,
+            kind: 'sea_tunnel_cover_shortage',
+            severity: 'error',
+            chainId: chain.id,
+            segmentIndex: si,
+            stationM: firstSample?.stationM ?? null,
+            x: firstSample?.x ?? null,
+            y: firstSample?.y ?? null,
+            message: `区間${si + 1}: 海底トンネルの深さが不足しています（海面下5m以上の深さが必要）`,
+          });
+        } else if (b.maxFillClearanceM > STRUCTURE_PARAMS.tunnelAboveGroundWarnM) {
+          violations.push({
+            id: `struct-tunnel-c${ci}-s${si}`,
+            kind: 'structure_mismatch',
+            severity: 'warning',
+            chainId: chain.id,
+            segmentIndex: si,
+            stationM: firstSample?.stationM ?? null,
+            x: firstSample?.x ?? null,
+            y: firstSample?.y ?? null,
+            message: `区間${si + 1}: トンネルが地上に出ています（+${b.maxFillClearanceM.toFixed(1)}m）`,
+          });
         }
       }
 
+      // 車種別・方向別（順方向 / 逆方向）の所要時間を測点積分で算出
+      const segSamples = alignment.samples.filter((s) => s.segmentIndex === si);
+      const calcDirTime = (vt: VehicleType, rev: boolean): number => {
+        if (segSamples.length < 2) {
+          const v = computeVehicleSpeedKmh(vt, seg.laneSpec, b.minRadiusM, 0, laneStdOk, seg.designSpeedKmh);
+          return (b.lengthM / 1000 / Math.max(8, v)) * 60;
+        }
+        let hrs = 0;
+        for (let k = 1; k < segSamples.length; k++) {
+          const prev = segSamples[k - 1];
+          const curr = segSamples[k];
+          const dsKm = Math.max(0, curr.stationM - prev.stationM) / 1000;
+          const grade = rev ? -curr.gradePct : curr.gradePct;
+          const vKmh = computeVehicleSpeedKmh(
+            vt,
+            seg.laneSpec,
+            curr.radiusM,
+            grade,
+            laneStdOk,
+            seg.designSpeedKmh,
+          );
+          hrs += dsKm / Math.max(8, vKmh);
+        }
+        return hrs * 60;
+      };
+      const fwdTimes: Record<VehicleType, number> = {
+        standard: calcDirTime('standard', false),
+        medium: calcDirTime('medium', false),
+        large: calcDirTime('large', false),
+      };
+      const revTimes: Record<VehicleType, number> = {
+        standard: calcDirTime('standard', true),
+        medium: calcDirTime('medium', true),
+        large: calcDirTime('large', true),
+      };
+
       const v0 = findOrAddVertex(n0.x, n0.y);
       const v1 = findOrAddVertex(n1.x, n1.y);
-      const laneSpecObj = LANE_SPECS[seg.laneSpec];
-      const timeMin = b.lengthM / 1000 / Math.max(10, b.avgSpeedKmh) * 60;
       const isOneWay = Boolean(laneSpecObj.isOneWay);
 
       if (isOneWay) {
         const fromV = seg.oneWayReversed ? v1 : v0;
         const toV = seg.oneWayReversed ? v0 : v1;
+        const vtTimes = seg.oneWayReversed ? revTimes : fwdTimes;
         edges.push({
           fromV,
           toV,
           chainIdx: ci,
           segIdx: si,
           lengthM: b.lengthM,
-          travelTimeMin: timeMin,
+          travelTimeMin: vtTimes.standard,
+          vehicleTimeMin: vtTimes,
           capacityVehPerHour: b.capacityVehPerHour,
           laneSpec: seg.laneSpec,
           isOneWay: true,
@@ -418,14 +552,14 @@ export function evaluateRoadNetwork(
           breakdown: adjBreakdown,
         });
       } else {
-        // 双方向規格：正逆両方向へエッジ登録（片側容量は往復容量の半分として扱う）
         edges.push({
           fromV: v0,
           toV: v1,
           chainIdx: ci,
           segIdx: si,
           lengthM: b.lengthM,
-          travelTimeMin: timeMin,
+          travelTimeMin: fwdTimes.standard,
+          vehicleTimeMin: fwdTimes,
           capacityVehPerHour: b.capacityVehPerHour,
           laneSpec: seg.laneSpec,
           isOneWay: false,
@@ -438,7 +572,8 @@ export function evaluateRoadNetwork(
           chainIdx: ci,
           segIdx: si,
           lengthM: b.lengthM,
-          travelTimeMin: timeMin,
+          travelTimeMin: revTimes.standard,
+          vehicleTimeMin: revTimes,
           capacityVehPerHour: b.capacityVehPerHour,
           laneSpec: seg.laneSpec,
           isOneWay: false,
@@ -750,9 +885,20 @@ export function evaluateRoadNetwork(
         }
       }
     }
-    const repTime = generalConnected
-      ? Math.max(generalRoute.forwardTimeMin, generalRoute.reverseTimeMin)
-      : Infinity;
+    let repTime = Infinity;
+    if (generalConnected) {
+      const sumRouteVehTime = (edgesOnRoute: DirectedEdge[]) => {
+        const fwd = edgesOnRoute
+          .filter((e) => e.fromV < e.toV || e.isOneWay)
+          .reduce((s, e) => s + e.vehicleTimeMin[vt], 0);
+        const rev = edgesOnRoute
+          .filter((e) => e.fromV > e.toV || e.isOneWay)
+          .reduce((s, e) => s + e.vehicleTimeMin[vt], 0);
+        return Math.max(fwd, rev);
+      };
+      const byVehicle = sumRouteVehTime(generalRoute.usedEdges);
+      repTime = byVehicle > 0 ? byVehicle : Math.max(generalRoute.forwardTimeMin, generalRoute.reverseTimeMin);
+    }
     return {
       vehicleType: vt,
       passable: failedReasons.length === 0,
@@ -819,9 +965,16 @@ export function evaluateRoadNetwork(
     });
   }
 
-  // 代表通過時間（高速道路フェーズでは高速側も目標時間をチェック）
+  // 代表通過時間（必須車種のうち最も遅い車種を基準に評価）
+  const reqVehResults = vehicleResults.filter((v) => effStage.requiredVehicles.includes(v.vehicleType));
+  const slowestReqTime =
+    reqVehResults.length > 0 && reqVehResults.every((v) => Number.isFinite(v.travelTimeMin))
+      ? Math.max(...reqVehResults.map((v) => v.travelTimeMin))
+      : Infinity;
   const genTimeMin = generalConnected
-    ? Math.max(generalRoute.forwardTimeMin, generalRoute.reverseTimeMin)
+    ? Number.isFinite(slowestReqTime)
+      ? slowestReqTime
+      : Math.max(generalRoute.forwardTimeMin, generalRoute.reverseTimeMin)
     : Infinity;
   const expTimeMin =
     expRoute && expRoute.connectedBothWays
@@ -831,21 +984,36 @@ export function evaluateRoadNetwork(
     endpoints.expressway && Number.isFinite(expTimeMin) ? expTimeMin : genTimeMin;
 
   const expTargetMin = phase?.expresswayEndpoints?.targetTravelTimeMin ?? effStage.targetTravelTimeMin;
-  const travelTimePass =
-    isConnected &&
-    genTimeMin <= effStage.targetTravelTimeMin &&
-    (!endpoints.expressway || expTimeMin <= expTargetMin);
+  const genTimePass = genTimeMin <= effStage.targetTravelTimeMin;
+  const expTimePass = !endpoints.expressway || expTimeMin <= expTargetMin;
+  const travelTimePass = isConnected && genTimePass && expTimePass;
   if (isConnected && !travelTimePass) {
-    violations.push({
-      id: 'travel-time-exceeded',
-      kind: 'travel_time_exceeded',
-      severity: 'error',
-      segmentIndex: null,
-      stationM: null,
-      x: null,
-      y: null,
-      message: `通過時間超過（${representativeTravelTimeMin.toFixed(1)}分 / 目標 ${effStage.targetTravelTimeMin.toFixed(1)}分以内）`,
-    });
+    if (!genTimePass) {
+      violations.push({
+        id: 'travel-time-exceeded-gen',
+        kind: 'travel_time_exceeded',
+        severity: 'error',
+        segmentIndex: null,
+        stationM: null,
+        x: null,
+        y: null,
+        message: endpoints.expressway
+          ? `一般道の通過時間超過（${genTimeMin.toFixed(1)}分 / 目標 ${effStage.targetTravelTimeMin.toFixed(1)}分以内）`
+          : `通過時間超過（${genTimeMin.toFixed(1)}分 / 目標 ${effStage.targetTravelTimeMin.toFixed(1)}分以内）`,
+      });
+    }
+    if (endpoints.expressway && !expTimePass) {
+      violations.push({
+        id: 'travel-time-exceeded-exp',
+        kind: 'travel_time_exceeded',
+        severity: 'error',
+        segmentIndex: null,
+        stationM: null,
+        x: null,
+        y: null,
+        message: `高速道路の通過時間超過（${expTimeMin.toFixed(1)}分 / 目標 ${expTargetMin.toFixed(1)}分以内）`,
+      });
+    }
   }
 
   const noInterferencePass = !anyCurveInterference;
@@ -868,13 +1036,26 @@ export function evaluateRoadNetwork(
     });
   }
 
-  // 想定需要ベースの30年便益と B/C（evaluation.ts と同一計算式）
+  // 想定需要ベースの30年便益と B/C（evaluation.ts と同一計算式・1.00以上必須）
   const totalCostM = totalConstructionCostM + totalMaintenanceCost30yM;
   const { timeSavingBenefitM, economicBenefitM, totalBenefitM } = isConnected
     ? computeNeedBasedBenefits(effStage, representativeTravelTimeMin)
     : { timeSavingBenefitM: 0, economicBenefitM: 0, totalBenefitM: 0 };
   const benefitCostRatio =
     isConnected && totalCostM > 1e-6 ? totalBenefitM / totalCostM : 0;
+  const bcPass = isConnected && benefitCostRatio >= 1.0 - 1e-6;
+  if (isConnected && !bcPass) {
+    violations.push({
+      id: 'bc-below-one',
+      kind: 'bc_below_one',
+      severity: 'error',
+      segmentIndex: null,
+      stationM: null,
+      x: null,
+      y: null,
+      message: `費用便益比が不足しています（B/C ${benefitCostRatio.toFixed(2)} / 1.00以上必要）`,
+    });
+  }
 
   const allRequirementsMet =
     isConnected &&
@@ -882,6 +1063,7 @@ export function evaluateRoadNetwork(
     capacityPass &&
     travelTimePass &&
     budgetPass &&
+    bcPass &&
     noInterferencePass &&
     earthworkHeightPass &&
     crossingsPass;
@@ -919,6 +1101,7 @@ export function evaluateRoadNetwork(
       travelTimePass,
       budgetLimitM,
       budgetPass,
+      bcPass,
       noInterferencePass,
       earthworkHeightPass,
       crossingsPass,

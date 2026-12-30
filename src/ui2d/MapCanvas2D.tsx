@@ -69,8 +69,7 @@ interface MapCanvas2DProps {
 }
 
 const MIN_ZOOM = 1.0;
-const MAX_ZOOM = 5.0;
-const BASE_TEX_W = 1200;
+const DEFAULT_MAX_ZOOM = 5.0;
 
 interface LaneMarking {
   /** 道路中心（対向境界）からの左側法線オフセット（レーン幅単位、左が正・右が負） */
@@ -242,6 +241,15 @@ function drawContourSegments(
 
   for (let ry = 0; ry < rows - 1; ry++) {
     for (let rx = 0; rx < cols - 1; rx++) {
+      if (
+        terrain.isSea &&
+        (terrain.isSea[ry * cols + rx] === 1 ||
+          terrain.isSea[ry * cols + rx + 1] === 1 ||
+          terrain.isSea[(ry + 1) * cols + rx] === 1 ||
+          terrain.isSea[(ry + 1) * cols + rx + 1] === 1)
+      ) {
+        continue;
+      }
       const a = elevation[ry * cols + rx];
       const b = elevation[ry * cols + rx + 1];
       const c = elevation[(ry + 1) * cols + rx + 1];
@@ -466,7 +474,7 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
 
   // ベース地形・等高線オフスクリーン（固定解像度で1回だけ生成しズーム60fps維持）
   const baseCanvas = useMemo(() => {
-    const texW = BASE_TEX_W;
+    const texW = Math.min(2000, Math.max(1200, Math.round(terrain.widthM / 4)));
     const texH = Math.max(200, Math.round(texW * (terrain.heightM / terrain.widthM)));
     const off = document.createElement('canvas');
     off.width = texW;
@@ -488,10 +496,11 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
 
         const idx = ry * terrain.cols + rx;
         const elev = terrain.elevation[idx];
+        const isSeaCell = terrain.isSea ? terrain.isSea[idx] === 1 : false;
         const t = Math.max(0, Math.min(1, (elev - terrain.minElevationM) / elevRange));
-        let [r, g, b] = hypsometricColor(t);
+        let [r, g, b] = isSeaCell ? [112, 178, 224] : hypsometricColor(t);
 
-        if (showGeology) {
+        if (!isSeaCell && showGeology) {
           const geo = terrain.geology[idx];
           if (geo === 'fracture_zone') {
             r = r * 0.48 + 220 * 0.52;
@@ -512,7 +521,7 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
           }
         }
 
-        if (showSlope) {
+        if (!isSeaCell && showSlope) {
           const slope = terrain.slopeDeg[idx];
           if (slope > 35) {
             r = r * 0.4 + 220 * 0.6;
@@ -670,7 +679,8 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
       const zoomFactor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
 
       setCamera((prev) => {
-        const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, prev.zoom * zoomFactor));
+        const dynMaxZoom = Math.max(DEFAULT_MAX_ZOOM, Math.min(18.0, terrain.widthM / 500));
+        const nextZoom = Math.max(MIN_ZOOM, Math.min(dynMaxZoom, prev.zoom * zoomFactor));
         if (Math.abs(nextZoom - prev.zoom) < 1e-4) return prev;
         const baseScale = Math.min(
           canvasSize.width / terrain.widthM,
@@ -723,7 +733,8 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
 
   const zoomByButton = (factor: number) => {
     setCamera((prev) => {
-      const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, prev.zoom * factor));
+      const dynMaxZoom = Math.max(DEFAULT_MAX_ZOOM, Math.min(18.0, terrain.widthM / 500));
+      const nextZoom = Math.max(MIN_ZOOM, Math.min(dynMaxZoom, prev.zoom * factor));
       if (nextZoom === MIN_ZOOM) return { zoom: 1, panX: 0, panY: 0 };
       const ratio = nextZoom / prev.zoom;
       return { zoom: nextZoom, panX: prev.panX * ratio, panY: prev.panY * ratio };
@@ -749,27 +760,50 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
     );
   }, [hoverWorld, chains, stageEndpoints, snapRadiusM, activeAnchor]);
 
-  // プレビュー提案線形（区間境界への合流時は直線のみ、端点スナップ時は両端接線一致で滑らか接続）
+  // プレビュー提案線形（起点・終点・途中ノードとも既存道路と接線一致で滑らかに分岐・合流、Shift押下で直線）
   const previewGeometry = useMemo(() => {
     if (!activeAnchor || !hoverWorld) return null;
     const target = hoverSnap ? { x: hoverSnap.x, y: hoverSnap.y } : hoverWorld;
-    const isBranchMerge = hoverSnap?.endpoint === 'branch';
-    const tan0 =
-      !isBranchMerge && activeAnchor.tangentX !== null && activeAnchor.tangentY !== null
-        ? { x: activeAnchor.tangentX, y: activeAnchor.tangentY }
-        : null;
-    const tan1 =
-      !isBranchMerge &&
-      (hoverSnap?.chainId || hoverSnap?.stageEndpoint) &&
+    const dx = target.x - activeAnchor.x;
+    const dy = target.y - activeAnchor.y;
+
+    let tan0: { x: number; y: number } | null = null;
+    if (activeAnchor.tangentX !== null && activeAnchor.tangentY !== null) {
+      if (activeAnchor.endpoint === 'branch') {
+        const dot = activeAnchor.tangentX * dx + activeAnchor.tangentY * dy;
+        tan0 =
+          dot >= 0
+            ? { x: activeAnchor.tangentX, y: activeAnchor.tangentY }
+            : { x: -activeAnchor.tangentX, y: -activeAnchor.tangentY };
+      } else {
+        tan0 = { x: activeAnchor.tangentX, y: activeAnchor.tangentY };
+      }
+    }
+
+    let tan1: { x: number; y: number } | null = null;
+    if (
+      !shiftDown &&
+      hoverSnap &&
+      (hoverSnap.chainId || hoverSnap.stageEndpoint) &&
       hoverSnap.tangentX !== null &&
       hoverSnap.tangentY !== null
-        ? { x: -hoverSnap.tangentX, y: -hoverSnap.tangentY }
-        : null;
+    ) {
+      if (hoverSnap.endpoint === 'branch') {
+        const dot = hoverSnap.tangentX * dx + hoverSnap.tangentY * dy;
+        tan1 =
+          dot >= 0
+            ? { x: hoverSnap.tangentX, y: hoverSnap.tangentY }
+            : { x: -hoverSnap.tangentX, y: -hoverSnap.tangentY };
+      } else {
+        tan1 = { x: -hoverSnap.tangentX, y: -hoverSnap.tangentY };
+      }
+    }
+
     return proposeRoadSegment(
       { x: activeAnchor.x, y: activeAnchor.y },
       tan0,
       target,
-      isBranchMerge || shiftDown,
+      shiftDown,
       tan1,
     );
   }, [activeAnchor, hoverWorld, hoverSnap, shiftDown]);
@@ -1509,23 +1543,16 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
 
       ctx.font = 'bold 14px system-ui, sans-serif';
       const tw = ctx.measureText(ep.label).width;
+      const lx = Math.max(6, Math.min(width - tw - 14, p.x + 12));
       ctx.fillStyle = 'rgba(255,255,255,0.92)';
-      ctx.fillRect(p.x + 12, p.y - 21, tw + 10, 21);
+      ctx.fillRect(lx, p.y - 21, tw + 10, 21);
       ctx.fillStyle = '#0f172a';
-      ctx.fillText(ep.label, p.x + 17, p.y - 5);
+      ctx.fillText(ep.label, lx + 5, p.y - 5);
       ctx.restore();
     };
     drawEndpoint(stageEndpoints.start, '#16a34a');
     drawEndpoint(stageEndpoints.end, '#ea580c');
 
-    // スケールバー (200m)
-    const barPx = 200 * transform.scale;
-    ctx.save();
-    ctx.fillStyle = 'rgba(255,255,255,0.88)';
-    ctx.fillRect(10, height - 32, barPx + 16, 22);
-    ctx.strokeStyle = '#0f172a';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
     // 道路同士の立体交差・干渉マーカー
     for (const cr of crossings) {
       const cp = worldToScreen(cr.x, cr.y);
@@ -1659,12 +1686,30 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
     ctx.fillText('N', nx, ny + 12);
     ctx.restore();
 
+    // 動的スケールバー（独立した beginPath / save / restore で他要素と干渉しない）
+    const scaleCandidates = [50, 100, 200, 500, 1000, 2000];
+    const barDistM =
+      scaleCandidates.find((d) => d * transform.scale >= 60) ??
+      scaleCandidates[scaleCandidates.length - 1];
+    const barPx = barDistM * transform.scale;
+    const barLabel = barDistM >= 1000 ? `${barDistM / 1000} km` : `${barDistM} m`;
+    ctx.save();
+    ctx.fillStyle = 'rgba(255,255,255,0.88)';
+    ctx.fillRect(10, height - 32, Math.max(barPx + 16, 68), 22);
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
     ctx.moveTo(18, height - 15);
     ctx.lineTo(18 + barPx, height - 15);
+    ctx.moveTo(18, height - 19);
+    ctx.lineTo(18, height - 12);
+    ctx.moveTo(18 + barPx, height - 19);
+    ctx.lineTo(18 + barPx, height - 12);
     ctx.stroke();
     ctx.fillStyle = '#0f172a';
-    ctx.font = '11px system-ui, sans-serif';
-    ctx.fillText('200 m', 18 + Math.max(4, barPx / 2 - 16), height - 19);
+    ctx.font = 'bold 11px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(barLabel, 18 + barPx / 2, height - 19);
     ctx.restore();
   }, [
     baseCanvas,
@@ -1789,22 +1834,47 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
     if (activeAnchor) {
       const target = hoverSnap ? { x: hoverSnap.x, y: hoverSnap.y } : w;
       const isBranchMerge = hoverSnap?.endpoint === 'branch';
-      const tan0 =
-        !isBranchMerge && activeAnchor.tangentX !== null && activeAnchor.tangentY !== null
-          ? { x: activeAnchor.tangentX, y: activeAnchor.tangentY }
-          : null;
-      const tan1 =
-        !isBranchMerge &&
-        (hoverSnap?.chainId || hoverSnap?.stageEndpoint) &&
+      const dx = target.x - activeAnchor.x;
+      const dy = target.y - activeAnchor.y;
+      const useStraight = e.shiftKey || shiftDown;
+
+      let tan0: { x: number; y: number } | null = null;
+      if (activeAnchor.tangentX !== null && activeAnchor.tangentY !== null) {
+        if (activeAnchor.endpoint === 'branch') {
+          const dot = activeAnchor.tangentX * dx + activeAnchor.tangentY * dy;
+          tan0 =
+            dot >= 0
+              ? { x: activeAnchor.tangentX, y: activeAnchor.tangentY }
+              : { x: -activeAnchor.tangentX, y: -activeAnchor.tangentY };
+        } else {
+          tan0 = { x: activeAnchor.tangentX, y: activeAnchor.tangentY };
+        }
+      }
+
+      let tan1: { x: number; y: number } | null = null;
+      if (
+        !useStraight &&
+        hoverSnap &&
+        (hoverSnap.chainId || hoverSnap.stageEndpoint) &&
         hoverSnap.tangentX !== null &&
         hoverSnap.tangentY !== null
-          ? { x: -hoverSnap.tangentX, y: -hoverSnap.tangentY }
-          : null;
+      ) {
+        if (hoverSnap.endpoint === 'branch') {
+          const dot = hoverSnap.tangentX * dx + hoverSnap.tangentY * dy;
+          tan1 =
+            dot >= 0
+              ? { x: hoverSnap.tangentX, y: hoverSnap.tangentY }
+              : { x: -hoverSnap.tangentX, y: -hoverSnap.tangentY };
+        } else {
+          tan1 = { x: -hoverSnap.tangentX, y: -hoverSnap.tangentY };
+        }
+      }
+
       const geom = proposeRoadSegment(
         { x: activeAnchor.x, y: activeAnchor.y },
         tan0,
         target,
-        isBranchMerge || e.shiftKey || shiftDown,
+        useStraight,
         tan1,
       );
       if (geom.arcLengthM >= 8) {
@@ -2063,6 +2133,7 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
       y: hoverWorld.y,
       elevationM: s.elevationM,
       slopeDeg: s.slopeDeg,
+      isSea: Boolean(s.isSea),
       geologyLabel: GEOLOGY_PARAMS[s.geology].shortLabel,
       segLabel,
     };
@@ -2165,7 +2236,9 @@ export const MapCanvas2D: React.FC<MapCanvas2DProps> = ({
           {hoverInfo?.segLabel
             ? ` ｜ ${hoverInfo.segLabel}`
             : hoverInfo
-              ? ` ｜ ${hoverInfo.elevationM.toFixed(0)}m / ${hoverInfo.slopeDeg.toFixed(1)}°`
+              ? hoverInfo.isSea
+                ? ' ｜ 海上'
+                : ` ｜ ${hoverInfo.elevationM.toFixed(0)}m / ${hoverInfo.slopeDeg.toFixed(1)}°`
               : ''}
         </span>
       </div>

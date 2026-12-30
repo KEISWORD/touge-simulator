@@ -3,6 +3,7 @@ import { LANE_SPECS, VIEW3D_PARAMS } from '../config/parameters';
 import { computeChainAlignment, type StageEndpoints } from '../core/draftNetwork';
 import { sampleTerrain } from '../core/terrain';
 import type {
+  AlignmentResult,
   AlignmentSample,
   LaneSpecId,
   RoadChain,
@@ -10,6 +11,155 @@ import type {
   TerrainGrid,
 } from '../core/types';
 import { worldToScene } from './terrainMesh';
+
+function getCachedAlignment(
+  chain: RoadChain,
+  terrain: TerrainGrid,
+  cache?: Map<string, AlignmentResult>,
+): AlignmentResult {
+  const hit = cache?.get(chain.id);
+  if (hit) return hit;
+  const al = computeChainAlignment(chain, terrain);
+  cache?.set(chain.id, al);
+  return al;
+}
+
+interface MaterialPool {
+  std(
+    color: string,
+    opts?: {
+      roughness?: number;
+      metalness?: number;
+      flatShading?: boolean;
+      side?: THREE.Side;
+      emissive?: string;
+      emissiveIntensity?: number;
+    },
+  ): THREE.MeshStandardMaterial;
+  basic(color: string, side?: THREE.Side): THREE.MeshBasicMaterial;
+  roadStopMat(): THREE.MeshBasicMaterial;
+  stopSignMat(): THREE.MeshStandardMaterial;
+}
+
+function createMaterialPool(): MaterialPool {
+  const stdMap = new Map<string, THREE.MeshStandardMaterial>();
+  const basicMap = new Map<string, THREE.MeshBasicMaterial>();
+  let roadStop: THREE.MeshBasicMaterial | null = null;
+  let stopSign: THREE.MeshStandardMaterial | null = null;
+
+  return {
+    std(color, opts = {}) {
+      const roughness = opts.roughness ?? 0.85;
+      const metalness = opts.metalness ?? 0;
+      const flatShading = opts.flatShading ?? false;
+      const side = opts.side ?? THREE.FrontSide;
+      const emissive = opts.emissive ?? '';
+      const emissiveIntensity = opts.emissiveIntensity ?? 0;
+      const key = `${color}|${roughness}|${metalness}|${flatShading}|${side}|${emissive}|${emissiveIntensity}`;
+      let mat = stdMap.get(key);
+      if (!mat) {
+        mat = new THREE.MeshStandardMaterial({
+          color,
+          roughness,
+          metalness,
+          flatShading,
+          side,
+          ...(emissive ? { emissive: new THREE.Color(emissive), emissiveIntensity } : {}),
+        });
+        stdMap.set(key, mat);
+      }
+      return mat;
+    },
+    basic(color, side = THREE.FrontSide) {
+      const key = `${color}|${side}`;
+      let mat = basicMap.get(key);
+      if (!mat) {
+        mat = new THREE.MeshBasicMaterial({ color, side });
+        basicMap.set(key, mat);
+      }
+      return mat;
+    },
+    roadStopMat() {
+      if (roadStop) return roadStop;
+      if (typeof document === 'undefined') {
+        roadStop = new THREE.MeshBasicMaterial({ color: '#f8fafc', side: THREE.DoubleSide });
+        return roadStop;
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = 128;
+      canvas.height = 256;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = '#f8fafc';
+        ctx.font = '900 66px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('止', 64, 48);
+        ctx.fillText('ま', 64, 128);
+        ctx.fillText('れ', 64, 208);
+      }
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.needsUpdate = true;
+      roadStop = new THREE.MeshBasicMaterial({
+        map: tex,
+        transparent: true,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      });
+      return roadStop;
+    },
+    stopSignMat() {
+      if (stopSign) return stopSign;
+      if (typeof document === 'undefined') {
+        stopSign = new THREE.MeshStandardMaterial({ color: '#dc2626', roughness: 0.4 });
+        return stopSign;
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = 256;
+      canvas.height = 256;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.clearRect(0, 0, 256, 256);
+        ctx.beginPath();
+        ctx.moveTo(16, 28);
+        ctx.lineTo(240, 28);
+        ctx.lineTo(128, 232);
+        ctx.closePath();
+        ctx.fillStyle = '#dc2626';
+        ctx.fill();
+        ctx.lineWidth = 14;
+        ctx.strokeStyle = '#ffffff';
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(32, 40);
+        ctx.lineTo(224, 40);
+        ctx.lineTo(128, 214);
+        ctx.closePath();
+        ctx.lineWidth = 5;
+        ctx.strokeStyle = '#dc2626';
+        ctx.stroke();
+
+        ctx.fillStyle = '#ffffff';
+        ctx.font = '900 44px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('止まれ', 128, 96);
+      }
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.needsUpdate = true;
+      stopSign = new THREE.MeshStandardMaterial({
+        map: tex,
+        transparent: true,
+        alphaTest: 0.2,
+        roughness: 0.4,
+        side: THREE.DoubleSide,
+      });
+      return stopSign;
+    },
+  };
+}
 
 export interface TunnelPortalOpening {
   /** 坑口中心の 2D ワールド座標 */
@@ -69,6 +219,10 @@ interface RoadFrame {
   inJunction?: boolean;
   /** 交差点＋横断歩道帯の中央線・車線線トリム対象か */
   inCrosswalk?: boolean;
+  /** 交差点盤面内側での滑らかな沈み込み量 (m, 負値) */
+  junctionSinkM?: number;
+  /** 双設トンネル坑口テーパー対応の中央分離帯片側幅 (m) */
+  medianHalfM?: number;
 }
 
 function getRoadSurfaceColor(laneSpec: LaneSpecId): string {
@@ -480,41 +634,81 @@ function buildCenterPoles(frames: RoadFrame[]): THREE.Group {
 }
 
 /**
- * 高速道路3車線以上の中央分離帯（スペース＋縁石・ガード）を生成
+ * 高速道路3車線以上の中央分離帯（および双設トンネル坑口手前の中壁テーパー）を生成。
+ * 交差点内部はスキップし、横断勾配を反映する。
  */
-function buildMedianStrip(frames: RoadFrame[], medianHalfM: number): THREE.Group {
+function buildMedianStrip(
+  frames: RoadFrame[],
+  baseMedianHalfM: number,
+  pool: MaterialPool,
+): THREE.Group {
   const group = new THREE.Group();
-  if (frames.length < 2 || medianHalfM <= 0.1) return group;
+  if (frames.length < 2) return group;
 
-  const curbW = Math.max(0.4, medianHalfM - 0.15);
   const lift = VIEW3D_PARAMS.roadSurfaceLiftM;
   const topH = 0.52;
+  const concreteMat = pool.std('#cbd5e1', { roughness: 0.85, side: THREE.DoubleSide });
+  const topMat = pool.std('#94a3b8', { roughness: 0.9, side: THREE.DoubleSide });
 
-  const topL: THREE.Vector3[] = [];
-  const topR: THREE.Vector3[] = [];
-  const botL: THREE.Vector3[] = [];
-  const botR: THREE.Vector3[] = [];
-  for (const f of frames) {
-    topL.push(f.pos.clone().addScaledVector(f.leftVec, curbW).add(new THREE.Vector3(0, lift + topH, 0)));
-    topR.push(f.pos.clone().addScaledVector(f.leftVec, -curbW).add(new THREE.Vector3(0, lift + topH, 0)));
-    botL.push(f.pos.clone().addScaledVector(f.leftVec, medianHalfM).add(new THREE.Vector3(0, lift, 0)));
-    botR.push(f.pos.clone().addScaledVector(f.leftVec, -medianHalfM).add(new THREE.Vector3(0, lift, 0)));
+  let i = 0;
+  while (i < frames.length - 1) {
+    // 交差点・分離帯幅0以下の区間をスキップして連続サブランに分割
+    const m0 = frames[i].medianHalfM ?? baseMedianHalfM;
+    const m1 = frames[i + 1].medianHalfM ?? baseMedianHalfM;
+    if (frames[i].inJunction || frames[i + 1].inJunction || (m0 <= 0.1 && m1 <= 0.1)) {
+      i++;
+      continue;
+    }
+    const run: RoadFrame[] = [frames[i]];
+    let j = i + 1;
+    while (j < frames.length) {
+      if (frames[j].inJunction) break;
+      const mj = frames[j].medianHalfM ?? baseMedianHalfM;
+      run.push(frames[j]);
+      if (mj <= 0.1) break;
+      j++;
+    }
+    i = j;
+
+    if (run.length < 2) continue;
+    const topL: THREE.Vector3[] = [];
+    const topR: THREE.Vector3[] = [];
+    const botL: THREE.Vector3[] = [];
+    const botR: THREE.Vector3[] = [];
+    for (const f of run) {
+      const mHalf = Math.max(0.08, f.medianHalfM ?? baseMedianHalfM);
+      const curbW = Math.max(0.05, mHalf - 0.15);
+      const cs = f.crossSlopeYPerM ?? 0;
+      topL.push(
+        f.pos
+          .clone()
+          .addScaledVector(f.leftVec, curbW)
+          .add(new THREE.Vector3(0, lift + topH + curbW * cs, 0)),
+      );
+      topR.push(
+        f.pos
+          .clone()
+          .addScaledVector(f.leftVec, -curbW)
+          .add(new THREE.Vector3(0, lift + topH - curbW * cs, 0)),
+      );
+      botL.push(
+        f.pos
+          .clone()
+          .addScaledVector(f.leftVec, mHalf)
+          .add(new THREE.Vector3(0, lift + mHalf * cs, 0)),
+      );
+      botR.push(
+        f.pos
+          .clone()
+          .addScaledVector(f.leftVec, -mHalf)
+          .add(new THREE.Vector3(0, lift - mHalf * cs, 0)),
+      );
+    }
+
+    group.add(new THREE.Mesh(buildRibbonGeometry(topL, topR), topMat));
+    group.add(new THREE.Mesh(buildRibbonGeometry(botL, topL), concreteMat));
+    group.add(new THREE.Mesh(buildRibbonGeometry(topR, botR), concreteMat));
   }
-
-  const concreteMat = new THREE.MeshStandardMaterial({
-    color: '#cbd5e1',
-    roughness: 0.85,
-    side: THREE.DoubleSide,
-  });
-  const topMat = new THREE.MeshStandardMaterial({
-    color: '#94a3b8',
-    roughness: 0.9,
-    side: THREE.DoubleSide,
-  });
-
-  group.add(new THREE.Mesh(buildRibbonGeometry(topL, topR), topMat));
-  group.add(new THREE.Mesh(buildRibbonGeometry(botL, topL), concreteMat));
-  group.add(new THREE.Mesh(buildRibbonGeometry(topR, botR), concreteMat));
   return group;
 }
 
@@ -640,58 +834,68 @@ export function computePortalPierLayout(
 }
 
 /**
- * 橋梁の桁・高欄・橋脚を生成（下の道路と干渉する箇所は自動で門型橋脚へ切替）
+ * 橋梁の桁・高欄・橋脚を生成（下の道路と干渉する箇所は自動で門型橋脚へ切替、交差点は高欄スキップ）
  */
 function buildBridgeStructures(
   frames: RoadFrame[],
   terrain: TerrainGrid,
   pierObstacles: RoadPierObstacle[],
   selfChainId: string,
+  pool: MaterialPool,
 ): THREE.Group {
   const group = new THREE.Group();
   const deckH = VIEW3D_PARAMS.bridgeDeckThicknessM;
 
-  // 橋桁底面＆側面
+  const concreteMat = pool.std('#cbd5e1', { roughness: 0.85, side: THREE.DoubleSide });
+  const railMat = pool.std('#0f766e', { roughness: 0.65, side: THREE.DoubleSide });
+
+  // 橋桁底面＆側面（交差点付近は横断勾配を反映し、高欄は交差点内側をスキップ）
   const leftTop: THREE.Vector3[] = [];
   const leftBot: THREE.Vector3[] = [];
   const rightTop: THREE.Vector3[] = [];
   const rightBot: THREE.Vector3[] = [];
-  const leftRailTop: THREE.Vector3[] = [];
-  const rightRailTop: THREE.Vector3[] = [];
 
   for (const f of frames) {
+    const cs = f.crossSlopeYPerM ?? 0;
+    const sink = f.junctionSinkM ?? 0;
     const lT = f.pos.clone().addScaledVector(f.leftVec, f.leftWidthM);
-    lT.y += VIEW3D_PARAMS.roadSurfaceLiftM;
+    lT.y += VIEW3D_PARAMS.roadSurfaceLiftM + f.leftWidthM * cs + sink;
     const rT = f.pos.clone().addScaledVector(f.leftVec, -f.rightWidthM);
-    rT.y += VIEW3D_PARAMS.roadSurfaceLiftM;
+    rT.y += VIEW3D_PARAMS.roadSurfaceLiftM - f.rightWidthM * cs + sink;
 
     leftTop.push(lT);
     rightTop.push(rT);
     leftBot.push(lT.clone().setY(lT.y - deckH));
     rightBot.push(rT.clone().setY(rT.y - deckH));
-    leftRailTop.push(lT.clone().setY(lT.y + 1.2));
-    rightRailTop.push(rT.clone().setY(rT.y + 1.2));
   }
-
-  const concreteMat = new THREE.MeshStandardMaterial({
-    color: '#cbd5e1',
-    roughness: 0.85,
-    side: THREE.DoubleSide,
-  });
-  const railMat = new THREE.MeshStandardMaterial({
-    color: '#0f766e',
-    roughness: 0.65,
-    side: THREE.DoubleSide,
-  });
 
   group.add(new THREE.Mesh(buildRibbonGeometry(leftBot, leftTop), concreteMat));
   group.add(new THREE.Mesh(buildRibbonGeometry(rightTop, rightBot), concreteMat));
   group.add(new THREE.Mesh(buildRibbonGeometry(rightBot, leftBot), concreteMat));
-  group.add(new THREE.Mesh(buildRibbonGeometry(leftTop, leftRailTop), railMat));
-  group.add(new THREE.Mesh(buildRibbonGeometry(rightRailTop, rightTop), railMat));
+
+  // 高欄（交差点内部 inJunction は貫通防止のためスキップして分割生成）
+  let ri = 0;
+  while (ri < frames.length - 1) {
+    if (frames[ri].inJunction || frames[ri + 1].inJunction) {
+      ri++;
+      continue;
+    }
+    const rStart = ri;
+    let rEnd = ri + 1;
+    while (rEnd < frames.length - 1 && !frames[rEnd].inJunction && !frames[rEnd + 1].inJunction) {
+      rEnd++;
+    }
+    const lRailBot = leftTop.slice(rStart, rEnd + 1);
+    const lRailTop = lRailBot.map((p) => p.clone().setY(p.y + 1.2));
+    const rRailBot = rightTop.slice(rStart, rEnd + 1);
+    const rRailTop = rRailBot.map((p) => p.clone().setY(p.y + 1.2));
+    group.add(new THREE.Mesh(buildRibbonGeometry(lRailBot, lRailTop), railMat));
+    group.add(new THREE.Mesh(buildRibbonGeometry(rRailTop, rRailBot), railMat));
+    ri = rEnd + 1;
+  }
 
   // 一定間隔の橋脚（下の道路と干渉する箇所は門型橋脚へ自動切替、地表 -4m まで貫入させて浮きゼロ）
-  const pierMat = new THREE.MeshStandardMaterial({ color: '#94a3b8', roughness: 0.9 });
+  const pierMat = pool.std('#94a3b8', { roughness: 0.9 });
   let nextPierStation = frames[0].stationM + VIEW3D_PARAMS.bridgePierIntervalM * 0.5;
   const endStation = frames[frames.length - 1].stationM - 12;
 
@@ -700,7 +904,19 @@ function buildBridgeStructures(
     nextPierStation = f.stationM + VIEW3D_PARAMS.bridgePierIntervalM;
 
     const topY = f.designElev - deckH;
-    const groundY = f.groundElev - 4;
+    const width = Math.max(2.8, (f.leftWidthM + f.rightWidthM) * 0.55);
+    const centerOffset = (f.leftWidthM - f.rightWidthM) * 0.5;
+    const gLeft = sampleTerrain(
+      terrain,
+      f.worldX + f.leftVec.x * (centerOffset + width * 0.5),
+      f.worldY + f.leftVec.z * (centerOffset + width * 0.5),
+    ).elevationM;
+    const gRight = sampleTerrain(
+      terrain,
+      f.worldX + f.leftVec.x * (centerOffset - width * 0.5),
+      f.worldY + f.leftVec.z * (centerOffset - width * 0.5),
+    ).elevationM;
+    const groundY = Math.min(f.groundElev, gLeft, gRight) - 4;
     const h = topY - groundY;
     if (h <= 1.5) continue;
 
@@ -747,10 +963,8 @@ function buildBridgeStructures(
         group.add(col);
       }
     } else {
-      const width = Math.max(2.8, (f.leftWidthM + f.rightWidthM) * 0.55);
       const pierGeo = new THREE.BoxGeometry(width, h, 2.4);
       const pier = new THREE.Mesh(pierGeo, pierMat);
-      const centerOffset = (f.leftWidthM - f.rightWidthM) * 0.5;
       pier.position.copy(f.pos).addScaledVector(f.leftVec, centerOffset);
       pier.position.y = groundY + h * 0.5;
       pier.rotation.y = yaw;
@@ -937,11 +1151,11 @@ function buildTunnelStructures(frames: RoadFrame[], terrain: TerrainGrid): THREE
   const plaqueMat = new THREE.MeshStandardMaterial({ color: '#14532d', roughness: 0.5 });
 
   const portalConfigs = [
-    { frame: frames[0], outSign: -1 },
-    { frame: frames[frames.length - 1], outSign: 1 },
+    { frame: frames[0], adj: frames[1], outSign: -1 },
+    { frame: frames[frames.length - 1], adj: frames[frames.length - 2], outSign: 1 },
   ];
 
-  for (const { frame: pf, outSign } of portalConfigs) {
+  for (const { frame: pf, adj, outSign } of portalConfigs) {
     const innerHalfW = Math.max(pf.leftWidthM, pf.rightWidthM) + 0.28;
     const centerShift = (pf.leftWidthM - pf.rightWidthM) * 0.5;
     const outerHalfW = innerHalfW + 10.0;
@@ -953,6 +1167,12 @@ function buildTunnelStructures(frames: RoadFrame[], terrain: TerrainGrid): THREE
     const backExtent = 5.25;
     const wallDepth = frontExtent + backExtent;
     const wallCenterZ = -outSign * ((backExtent - frontExtent) * 0.5);
+
+    // 縦断勾配ピッチ角（入口側: pf -> adj、出口側: adj -> pf が進行方向）
+    const pFrom = outSign === -1 ? pf : adj;
+    const pTo = outSign === -1 ? adj : pf;
+    const horizDist = Math.max(0.1, Math.hypot(pTo.worldX - pFrom.worldX, pTo.worldY - pFrom.worldY));
+    const pitch = -Math.atan2(pTo.designElev - pFrom.designElev, horizDist);
 
     // 外枠コンクリート面壁（中央を馬蹄形アーチでくり抜き）
     const wallShape = new THREE.Shape();
@@ -984,7 +1204,9 @@ function buildTunnelStructures(frames: RoadFrame[], terrain: TerrainGrid): THREE
     const portalGroup = new THREE.Group();
     portalGroup.position.copy(pf.pos).addScaledVector(pf.leftVec, centerShift);
     portalGroup.position.y += VIEW3D_PARAMS.roadSurfaceLiftM;
+    portalGroup.rotation.order = 'YXZ';
     portalGroup.rotation.y = Math.atan2(pf.forwardVec.x, pf.forwardVec.z);
+    portalGroup.rotation.x = pitch;
 
     const wallMesh = new THREE.Mesh(wallGeo, portalMat);
     wallMesh.position.z = wallCenterZ;
@@ -1015,19 +1237,25 @@ function buildTunnelStructures(frames: RoadFrame[], terrain: TerrainGrid): THREE
     const f = frames[i];
     const halfW = Math.max(f.leftWidthM, f.rightWidthM) + 0.28;
     const centerShift = (f.leftWidthM - f.rightWidthM) * 0.5;
-    const outerSpread = halfW + 20.0;
-    const midSpread = halfW + 9.5;
-    const shoulderSpread = halfW + 3.5;
+    const isPortalEnd = i === 0 || i === frames.length - 1;
+    // 坑口端は面壁幅 (halfW + 10.0m) を超えないよう揃え、空洞断面の露出を防止する
+    const outerSpread = isPortalEnd ? halfW + 9.6 : halfW + 16.0;
+    const midSpread = isPortalEnd ? halfW + 6.5 : halfW + 9.0;
+    const shoulderSpread = halfW + 3.2;
 
     const leftFootWX = f.worldX + f.leftVec.x * (outerSpread + centerShift);
     const leftFootWY = f.worldY + f.leftVec.z * (outerSpread + centerShift);
     const leftFootGround = sampleTerrain(terrain, leftFootWX, leftFootWY).elevationM;
-    const leftFootElev = Math.min(leftFootGround - 8.0, f.designElev - 12.0);
+    const leftFootElev = isPortalEnd
+      ? f.designElev - 8.5
+      : Math.min(leftFootGround - 8.0, f.designElev - 12.0);
 
     const rightFootWX = f.worldX + f.leftVec.x * (-outerSpread + centerShift);
     const rightFootWY = f.worldY + f.leftVec.z * (-outerSpread + centerShift);
     const rightFootGround = sampleTerrain(terrain, rightFootWX, rightFootWY).elevationM;
-    const rightFootElev = Math.min(rightFootGround - 8.0, f.designElev - 12.0);
+    const rightFootElev = isPortalEnd
+      ? f.designElev - 8.5
+      : Math.min(rightFootGround - 8.0, f.designElev - 12.0);
 
     const profilePts: Array<[number, number]> = [
       [-outerSpread, rightFootElev - f.designElev],
@@ -1072,7 +1300,6 @@ function buildTunnelStructures(frames: RoadFrame[], terrain: TerrainGrid): THREE
     side: THREE.DoubleSide,
   });
   const moundMesh = new THREE.Mesh(flatMoundGeo, moundMat);
-  moundMesh.receiveShadow = true;
   group.add(moundMesh);
 
   return group;
@@ -1269,12 +1496,16 @@ function buildTwinTunnelStructures(
   const wallDepth = frontExtent + backExtent;
 
   const portalConfigs = [
-    { frame: baseFrames[0], outSign: -1 },
-    { frame: baseFrames[baseFrames.length - 1], outSign: 1 },
+    { frame: baseFrames[0], adj: baseFrames[1], outSign: -1 },
+    { frame: baseFrames[baseFrames.length - 1], adj: baseFrames[baseFrames.length - 2], outSign: 1 },
   ];
 
-  for (const { frame: pf, outSign } of portalConfigs) {
+  for (const { frame: pf, adj, outSign } of portalConfigs) {
     const wallCenterZ = -outSign * ((backExtent - frontExtent) * 0.5);
+    const pFrom = outSign === -1 ? pf : adj;
+    const pTo = outSign === -1 ? adj : pf;
+    const horizDist = Math.max(0.1, Math.hypot(pTo.worldX - pFrom.worldX, pTo.worldY - pFrom.worldY));
+    const pitch = -Math.atan2(pTo.designElev - pFrom.designElev, horizDist);
 
     const wallShape = new THREE.Shape();
     wallShape.moveTo(-rightOuterX, outerBotY);
@@ -1311,7 +1542,9 @@ function buildTwinTunnelStructures(
     const portalGroup = new THREE.Group();
     portalGroup.position.copy(pf.pos);
     portalGroup.position.y += VIEW3D_PARAMS.roadSurfaceLiftM;
+    portalGroup.rotation.order = 'YXZ';
     portalGroup.rotation.y = Math.atan2(pf.forwardVec.x, pf.forwardVec.z);
+    portalGroup.rotation.x = pitch;
 
     const wallMesh = new THREE.Mesh(wallGeo, portalMat);
     wallMesh.position.z = wallCenterZ;
@@ -1347,26 +1580,34 @@ function buildTwinTunnelStructures(
 
   for (let i = 0; i < baseFrames.length; i++) {
     const f = baseFrames[i];
-    const leftFootWX = f.worldX + f.leftVec.x * leftOuterSpread;
-    const leftFootWY = f.worldY + f.leftVec.z * leftOuterSpread;
-    const leftFootGround = sampleTerrain(terrain, leftFootWX, leftFootWY).elevationM;
-    const leftFootElev = Math.min(leftFootGround - 8.0, f.designElev - 12.0);
+    const isPortalEnd = i === 0 || i === baseFrames.length - 1;
+    const effLeftOuter = isPortalEnd ? leftOuterX - 0.4 : leftOuterSpread;
+    const effRightOuter = isPortalEnd ? rightOuterX - 0.4 : rightOuterSpread;
 
-    const rightFootWX = f.worldX - f.leftVec.x * rightOuterSpread;
-    const rightFootWY = f.worldY - f.leftVec.z * rightOuterSpread;
+    const leftFootWX = f.worldX + f.leftVec.x * effLeftOuter;
+    const leftFootWY = f.worldY + f.leftVec.z * effLeftOuter;
+    const leftFootGround = sampleTerrain(terrain, leftFootWX, leftFootWY).elevationM;
+    const leftFootElev = isPortalEnd
+      ? f.designElev - 8.5
+      : Math.min(leftFootGround - 8.0, f.designElev - 12.0);
+
+    const rightFootWX = f.worldX - f.leftVec.x * effRightOuter;
+    const rightFootWY = f.worldY - f.leftVec.z * effRightOuter;
     const rightFootGround = sampleTerrain(terrain, rightFootWX, rightFootWY).elevationM;
-    const rightFootElev = Math.min(rightFootGround - 8.0, f.designElev - 12.0);
+    const rightFootElev = isPortalEnd
+      ? f.designElev - 8.5
+      : Math.min(rightFootGround - 8.0, f.designElev - 12.0);
 
     const profilePts: Array<[number, number]> = [
-      [-rightOuterSpread, rightFootElev - f.designElev],
-      [-(layout.rightCenterM + rightInnerHW + 8.0), sideWallH + 0.4],
+      [-effRightOuter, rightFootElev - f.designElev],
+      [-(layout.rightCenterM + rightInnerHW + (isPortalEnd ? 4.8 : 8.0)), sideWallH + 0.4],
       [-(layout.rightCenterM + rightInnerHW + 2.5), archH + 1.8],
       [-layout.rightCenterM, archH + 2.9],
       [0, archH + 1.6],
       [layout.leftCenterM, archH + 2.9],
       [layout.leftCenterM + leftInnerHW + 2.5, archH + 1.8],
-      [layout.leftCenterM + leftInnerHW + 8.0, sideWallH + 0.4],
-      [leftOuterSpread, leftFootElev - f.designElev],
+      [layout.leftCenterM + leftInnerHW + (isPortalEnd ? 4.8 : 8.0), sideWallH + 0.4],
+      [effLeftOuter, leftFootElev - f.designElev],
     ];
 
     for (let s = 0; s < moundCols; s++) {
@@ -1402,7 +1643,6 @@ function buildTwinTunnelStructures(
     side: THREE.DoubleSide,
   });
   const moundMesh = new THREE.Mesh(flatMoundGeo, moundMat);
-  moundMesh.receiveShadow = true;
   group.add(moundMesh);
 
   return group;
@@ -1415,10 +1655,12 @@ function buildSingleChain3D(
   chain: RoadChain,
   terrain: TerrainGrid,
   pierObstacles: RoadPierObstacle[],
-  junctions: Junction3D[] = [],
+  junctions: Junction3D[],
+  pool: MaterialPool,
+  alignmentCache?: Map<string, AlignmentResult>,
 ): THREE.Group {
   const group = new THREE.Group();
-  const alignment = computeChainAlignment(chain, terrain);
+  const alignment = getCachedAlignment(chain, terrain, alignmentCache);
   if (alignment.samples.length < 2) return group;
 
   // セグメントごとの測点リストとプロファイル
@@ -1547,6 +1789,16 @@ function buildSingleChain3D(
         if (dist <= j.patchRadiusM + 0.8) {
           f.inJunction = true;
         }
+        // 交差点盤面外縁の段差・Zファイティングを防ぐため内側へ滑らかに沈める
+        const sinkOuterR = j.patchRadiusM + 0.8;
+        const sinkInnerR = Math.max(0, j.patchRadiusM - 2.2);
+        if (dist < sinkOuterR) {
+          const sw =
+            dist <= sinkInnerR
+              ? 1.0
+              : 1.0 - smoothstep((dist - sinkInnerR) / Math.max(0.5, sinkOuterR - sinkInnerR));
+          f.junctionSinkM = Math.min(f.junctionSinkM ?? 0, -0.05 * sw);
+        }
         const cwTrimR =
           j.junctionType === 'signalized' ? j.patchRadiusM + 4.4 : j.patchRadiusM + 1.6;
         if (dist <= cwTrimR) {
@@ -1556,31 +1808,51 @@ function buildSingleChain3D(
     }
   }
 
-  // 連続する (laneSpec, structureType) ごとにメッシュ塊を分割して描画
-  let runStart = 0;
-  while (runStart < allFrames.length - 1) {
-    const head = allFrames[runStart];
-    let runEnd = runStart + 1;
-    while (
-      runEnd < allFrames.length - 1 &&
-      allFrames[runEnd].laneSpec === head.laneSpec &&
-      allFrames[runEnd].structureType === head.structureType
-    ) {
-      runEnd++;
+  // 連続する (laneSpec, structureType) ランを事前収集（双設トンネル隣接テーパーの上り判定を本体と完全一致させる）
+  interface FrameRun {
+    start: number;
+    end: number;
+    laneSpec: LaneSpecId;
+    structureType: StructureType;
+    isUphill: boolean;
+  }
+  const runs: FrameRun[] = [];
+  {
+    let rs = 0;
+    while (rs < allFrames.length - 1) {
+      const h = allFrames[rs];
+      let re = rs + 1;
+      while (
+        re < allFrames.length - 1 &&
+        allFrames[re].laneSpec === h.laneSpec &&
+        allFrames[re].structureType === h.structureType
+      ) {
+        re++;
+      }
+      runs.push({
+        start: rs,
+        end: re,
+        laneSpec: h.laneSpec,
+        structureType: h.structureType,
+        isUphill: allFrames[re].designElev >= allFrames[rs].designElev,
+      });
+      rs = re;
     }
-    const subFrames = allFrames.slice(runStart, runEnd + 1);
-    runStart = runEnd;
+  }
 
+  // 連続ランごとにメッシュを構築
+  for (let runIdx = 0; runIdx < runs.length; runIdx++) {
+    const run = runs[runIdx];
+    const subFrames = allFrames.slice(run.start, run.end + 1);
     if (subFrames.length < 2) continue;
 
+    const head = run;
     const medianHalfM = getExpresswayMedianHalfM(head.laneSpec);
     const isTwinTunnel = head.structureType === 'tunnel' && isTwinTunnelSpec(head.laneSpec);
 
     // 4〜5車線トンネルは上下線別の双設トンネル（2穴一体型ポータル＋一体型マウンド）として描画
     if (isTwinTunnel) {
-      const isUphill =
-        subFrames[subFrames.length - 1].designElev >= subFrames[0].designElev;
-      const layout = getTwinTunnelLayout(head.laneSpec, isUphill);
+      const layout = getTwinTunnelLayout(head.laneSpec, run.isUphill);
 
       const makeTubeFrames = (side: 'left' | 'right'): RoadFrame[] => {
         const centerM = side === 'left' ? layout.leftCenterM : -layout.rightCenterM;
@@ -1609,8 +1881,7 @@ function buildSingleChain3D(
           tLeftPts.push(lp);
           tRightPts.push(rp);
         }
-        const surfaceMat = new THREE.MeshStandardMaterial({
-          color: getRoadSurfaceColor(head.laneSpec),
+        const surfaceMat = pool.std(getRoadSurfaceColor(head.laneSpec), {
           roughness: 0.82,
           side: THREE.DoubleSide,
         });
@@ -1640,52 +1911,69 @@ function buildSingleChain3D(
       continue;
     }
 
-    // 双設トンネルに隣接する非トンネル区間は坑口前後 35m で滑らかに幅を合わせて分離・合流させる
-    const prevRunFrame = runStart - subFrames.length >= 0 ? allFrames[runStart - subFrames.length] : null;
-    const nextRunFrame = runStart < allFrames.length - 1 ? allFrames[runStart + 1] : null;
-    const touchesTwinStart =
-      Boolean(prevRunFrame && prevRunFrame.structureType === 'tunnel' && isTwinTunnelSpec(prevRunFrame.laneSpec));
-    const touchesTwinEnd =
-      Boolean(nextRunFrame && nextRunFrame.structureType === 'tunnel' && isTwinTunnelSpec(nextRunFrame.laneSpec));
+    // 双設トンネルに隣接する非トンネル区間は坑口前後 35m で滑らかに幅・中央分離帯を中壁へ合わせる
+    const prevRun = runIdx > 0 ? runs[runIdx - 1] : null;
+    const nextRun = runIdx < runs.length - 1 ? runs[runIdx + 1] : null;
+    const touchesTwinStart = Boolean(
+      prevRun && prevRun.structureType === 'tunnel' && isTwinTunnelSpec(prevRun.laneSpec),
+    );
+    const touchesTwinEnd = Boolean(
+      nextRun && nextRun.structureType === 'tunnel' && isTwinTunnelSpec(nextRun.laneSpec),
+    );
 
-    // 高速3車線以上の中央分離帯＋双設トンネル隣接時の坑口テーパー拡幅
     const effFrames: RoadFrame[] = subFrames.map((f) => {
       let extraL = medianHalfM;
       let extraR = medianHalfM;
+      let effMedianHalf = medianHalfM;
       const taperDist = 35;
-      if (touchesTwinStart && prevRunFrame) {
+      if (touchesTwinStart && prevRun) {
         const d = f.stationM - subFrames[0].stationM;
         if (d < taperDist) {
           const u = 1 - smoothstep(d / taperDist);
-          const layout = getTwinTunnelLayout(prevRunFrame.laneSpec, f.designElev >= prevRunFrame.designElev);
+          const layout = getTwinTunnelLayout(prevRun.laneSpec, prevRun.isUphill);
           const targetL = layout.leftCenterM + layout.leftTubeHalfW;
           const targetR = layout.rightCenterM + layout.rightTubeHalfW;
+          const targetWallHalf = Math.max(
+            0.5,
+            Math.min(layout.leftCenterM - layout.leftTubeHalfW, layout.rightCenterM - layout.rightTubeHalfW),
+          );
           extraL += Math.max(0, targetL - (f.leftWidthM + medianHalfM)) * u;
           extraR += Math.max(0, targetR - (f.rightWidthM + medianHalfM)) * u;
+          effMedianHalf = Math.max(effMedianHalf, medianHalfM + (targetWallHalf - medianHalfM) * u);
         }
       }
-      if (touchesTwinEnd && nextRunFrame) {
+      if (touchesTwinEnd && nextRun) {
         const d = subFrames[subFrames.length - 1].stationM - f.stationM;
         if (d < taperDist) {
           const u = 1 - smoothstep(d / taperDist);
-          const layout = getTwinTunnelLayout(nextRunFrame.laneSpec, nextRunFrame.designElev >= f.designElev);
+          const layout = getTwinTunnelLayout(nextRun.laneSpec, nextRun.isUphill);
           const targetL = layout.leftCenterM + layout.leftTubeHalfW;
           const targetR = layout.rightCenterM + layout.rightTubeHalfW;
+          const targetWallHalf = Math.max(
+            0.5,
+            Math.min(layout.leftCenterM - layout.leftTubeHalfW, layout.rightCenterM - layout.rightTubeHalfW),
+          );
           extraL += Math.max(0, targetL - (f.leftWidthM + medianHalfM)) * u;
           extraR += Math.max(0, targetR - (f.rightWidthM + medianHalfM)) * u;
+          effMedianHalf = Math.max(effMedianHalf, medianHalfM + (targetWallHalf - medianHalfM) * u);
         }
       }
-      return extraL > 0 || extraR > 0
-        ? { ...f, leftWidthM: f.leftWidthM + extraL, rightWidthM: f.rightWidthM + extraR }
-        : f;
+      return {
+        ...f,
+        leftWidthM: f.leftWidthM + extraL,
+        rightWidthM: f.rightWidthM + extraR,
+        medianHalfM: effMedianHalf,
+      };
     });
 
-    // 1. 路面リボン（交差点付近は通過側傾斜平面の横断勾配を反映し、盤面内側はわずかに沈めて重なりを防止）
+    const hasAnyMedian = effFrames.some((f) => (f.medianHalfM ?? 0) > 0.1);
+
+    // 1. 路面リボン（交差点付近は通過側傾斜平面の横断勾配を反映し、盤面内側は滑らかに沈めて重なりを防止）
     const leftPts: THREE.Vector3[] = [];
     const rightPts: THREE.Vector3[] = [];
     for (const f of effFrames) {
       const cs = f.crossSlopeYPerM ?? 0;
-      const junctionSink = f.inJunction ? -0.05 : 0;
+      const junctionSink = f.junctionSinkM ?? 0;
       const lp = f.pos.clone().addScaledVector(f.leftVec, f.leftWidthM);
       const rp = f.pos.clone().addScaledVector(f.leftVec, -f.rightWidthM);
       lp.y += VIEW3D_PARAMS.roadSurfaceLiftM + f.leftWidthM * cs + junctionSink;
@@ -1693,8 +1981,7 @@ function buildSingleChain3D(
       leftPts.push(lp);
       rightPts.push(rp);
     }
-    const surfaceMat = new THREE.MeshStandardMaterial({
-      color: getRoadSurfaceColor(head.laneSpec),
+    const surfaceMat = pool.std(getRoadSurfaceColor(head.laneSpec), {
       roughness: 0.82,
       side: THREE.DoubleSide,
     });
@@ -1718,11 +2005,25 @@ function buildSingleChain3D(
     if (leftEdgeLine) group.add(leftEdgeLine);
     if (rightEdgeLine) group.add(rightEdgeLine);
 
-    if (medianHalfM > 0) {
-      // 高速3車線以上：中央分離帯スペース＋内側白線
-      group.add(buildMedianStrip(effFrames, medianHalfM));
-      const innerL = buildMarkingMesh(effFrames, () => medianHalfM + 0.16, 0.2, '#f8fafc', false, true);
-      const innerR = buildMarkingMesh(effFrames, () => -(medianHalfM + 0.16), 0.2, '#f8fafc', false, true);
+    if (hasAnyMedian) {
+      // 高速3車線以上または双設トンネル坑口テーパー：中央分離帯スペース＋内側白線
+      group.add(buildMedianStrip(effFrames, medianHalfM, pool));
+      const innerL = buildMarkingMesh(
+        effFrames,
+        (f) => ((f.medianHalfM ?? 0) > 0.1 ? (f.medianHalfM ?? 0) + 0.16 : null),
+        0.2,
+        '#f8fafc',
+        false,
+        true,
+      );
+      const innerR = buildMarkingMesh(
+        effFrames,
+        (f) => ((f.medianHalfM ?? 0) > 0.1 ? -((f.medianHalfM ?? 0) + 0.16) : null),
+        0.2,
+        '#f8fafc',
+        false,
+        true,
+      );
       if (innerL) group.add(innerL);
       if (innerR) group.add(innerR);
 
@@ -1730,10 +2031,11 @@ function buildSingleChain3D(
       for (let k = 1; k < maxLeft; k++) {
         const line = buildMarkingMesh(
           effFrames,
-          (f) =>
-            !f.inTransition && k < f.leftLanes
-              ? medianHalfM + ((f.leftWidthM - medianHalfM) * k) / f.leftLanes
-              : null,
+          (f) => {
+            if (f.inTransition || k >= f.leftLanes) return null;
+            const mH = f.medianHalfM ?? medianHalfM;
+            return mH + ((f.leftWidthM - mH) * k) / f.leftLanes;
+          },
           0.2,
           '#f8fafc',
           true,
@@ -1745,10 +2047,11 @@ function buildSingleChain3D(
       for (let k = 1; k < maxRight; k++) {
         const line = buildMarkingMesh(
           effFrames,
-          (f) =>
-            !f.inTransition && k < f.rightLanes
-              ? -(medianHalfM + ((f.rightWidthM - medianHalfM) * k) / f.rightLanes)
-              : null,
+          (f) => {
+            if (f.inTransition || k >= f.rightLanes) return null;
+            const mH = f.medianHalfM ?? medianHalfM;
+            return -(mH + ((f.rightWidthM - mH) * k) / f.rightLanes);
+          },
           0.2,
           '#f8fafc',
           true,
@@ -1830,7 +2133,7 @@ function buildSingleChain3D(
       group.add(buildSideSlopeMesh(effFrames, terrain, 'left'));
       group.add(buildSideSlopeMesh(effFrames, terrain, 'right'));
     } else if (head.structureType === 'bridge') {
-      group.add(buildBridgeStructures(effFrames, terrain, pierObstacles, chain.id));
+      group.add(buildBridgeStructures(effFrames, terrain, pierObstacles, chain.id, pool));
     } else if (head.structureType === 'tunnel') {
       group.add(buildTunnelStructures(effFrames, terrain));
     }
@@ -1882,17 +2185,38 @@ export function collectRoadFootprints(
   chains: RoadChain[],
   terrain: TerrainGrid,
   endpoints: StageEndpoints,
+  alignmentCache?: Map<string, AlignmentResult>,
 ): RoadFootprint[] {
   const footprints: RoadFootprint[] = [];
 
-  // 既存アプローチ道路（A側・B側）
-  const approaches = [
-    { from: endpoints.startApproachFrom, to: endpoints.start },
-    { from: endpoints.end, to: endpoints.endApproachTo },
+  // 既存アプローチ道路（A側・B側・高速道路）を実幅ベースで追加
+  const approaches: Array<{
+    from: { x: number; y: number };
+    to: { x: number; y: number };
+    laneSpec: LaneSpecId;
+  }> = [
+    { from: endpoints.startApproachFrom, to: endpoints.start, laneSpec: endpoints.approachLaneSpec },
+    { from: endpoints.end, to: endpoints.endApproachTo, laneSpec: endpoints.approachLaneSpec },
   ];
+  if (endpoints.expressway) {
+    approaches.push(
+      {
+        from: endpoints.expressway.startApproachFrom,
+        to: endpoints.expressway.start,
+        laneSpec: endpoints.expressway.approachLaneSpec,
+      },
+      {
+        from: endpoints.expressway.end,
+        to: endpoints.expressway.endApproachTo,
+        laneSpec: endpoints.expressway.approachLaneSpec,
+      },
+    );
+  }
   for (const ap of approaches) {
     const dist = Math.hypot(ap.to.x - ap.from.x, ap.to.y - ap.from.y);
     const steps = Math.max(4, Math.ceil(dist / 8));
+    const halfWidthM =
+      LANE_SPECS[ap.laneSpec].widthM * 0.5 + getExpresswayMedianHalfM(ap.laneSpec);
     for (let i = 0; i <= steps; i++) {
       const t = i / steps;
       const wx = ap.from.x + (ap.to.x - ap.from.x) * t;
@@ -1903,7 +2227,7 @@ export function collectRoadFootprints(
         y: wy,
         designElev: elev,
         groundElev: elev,
-        halfWidthM: 4.5,
+        halfWidthM,
         slopeFootM: 8,
         structureType: 'earthwork',
         carveTerrain: true,
@@ -1915,7 +2239,7 @@ export function collectRoadFootprints(
   // 全設計チェーン
   for (const chain of chains) {
     if (chain.nodes.length < 2 || chain.segments.length < 1) continue;
-    const alignment = computeChainAlignment(chain, terrain);
+    const alignment = getCachedAlignment(chain, terrain, alignmentCache);
     const samples = alignment.samples;
     if (samples.length < 2) continue;
 
@@ -1954,12 +2278,13 @@ export function collectRoadFootprints(
       prof: LaneHalfProfile,
       structureType: StructureType,
       nearPortal: boolean,
+      medianHalfM = 0,
     ) => {
       // 登坂車線の左右非対称幅を実際の路面中心へシフトして反映
       const centerShift = (prof.leftM - prof.rightM) * 0.5;
       const cx = x + leftX * centerShift;
       const cy = y + leftY * centerShift;
-      const halfW = (prof.leftM + prof.rightM) * 0.5;
+      const halfW = (prof.leftM + prof.rightM) * 0.5 + medianHalfM;
 
       const cutDepth = Math.max(0, groundElev - designElev);
       const fillHeight = Math.max(0, designElev - groundElev);
@@ -2059,7 +2384,18 @@ export function collectRoadFootprints(
             nearPortal,
           );
         } else {
-          pushPoint(px, py, leftX, leftY, dElev, gElev, prof, seg.structureType, nearPortal);
+          pushPoint(
+            px,
+            py,
+            leftX,
+            leftY,
+            dElev,
+            gElev,
+            prof,
+            seg.structureType,
+            nearPortal,
+            seg.structureType === 'tunnel' ? 0 : getExpresswayMedianHalfM(seg.laneSpec),
+          );
         }
       };
 
@@ -2087,12 +2423,13 @@ export function collectRoadFootprints(
 export function collectTunnelPortals(
   chains: RoadChain[],
   terrain: TerrainGrid,
+  alignmentCache?: Map<string, AlignmentResult>,
 ): TunnelPortalOpening[] {
   const portals: TunnelPortalOpening[] = [];
 
   for (const chain of chains) {
     if (chain.nodes.length < 2 || chain.segments.length < 1) continue;
-    const alignment = computeChainAlignment(chain, terrain);
+    const alignment = getCachedAlignment(chain, terrain, alignmentCache);
     const samples = alignment.samples;
     if (samples.length < 2) continue;
 
@@ -2109,8 +2446,11 @@ export function collectTunnelPortals(
         if (!s2 || s2.structureType !== 'tunnel') break;
         idx++;
       }
-      const endIdx = idx - 1;
+      // buildSingleChain3D の slice(runStart, runEnd + 1) と一致させ出口開口ズレをなくす
+      const endIdx = Math.min(samples.length - 1, idx);
       if (endIdx <= startIdx) continue;
+
+      const isUp = samples[endIdx].designElevationM >= samples[startIdx].designElevationM;
 
       const startSample = samples[startIdx];
       const startNext = samples[Math.min(samples.length - 1, startIdx + 1)];
@@ -2123,7 +2463,6 @@ export function collectTunnelPortals(
       const sLeftX = sInY;
       const sLeftY = -sInX;
       if (isTwinTunnelSpec(startSeg.laneSpec)) {
-        const isUp = samples[endIdx].designElevationM >= samples[startIdx].designElevationM;
         const layout = getTwinTunnelLayout(startSeg.laneSpec, isUp);
         portals.push({
           x: startSample.x + sLeftX * layout.leftCenterM,
@@ -2144,14 +2483,16 @@ export function collectTunnelPortals(
           archHeightM: VIEW3D_PARAMS.tunnelArchHeightM,
         });
       } else {
+        const startProf = getLaneProfile(startSeg.laneSpec, isUp);
+        const startShift = (startProf.leftM - startProf.rightM) * 0.5;
         portals.push({
-          x: startSample.x,
-          y: startSample.y,
+          x: startSample.x + sLeftX * startShift,
+          y: startSample.y + sLeftY * startShift,
           designElev: startSample.designElevationM,
           inDirX: sInX,
           inDirY: sInY,
           halfWidthM:
-            LANE_SPECS[startSeg.laneSpec].widthM * 0.5 +
+            Math.max(startProf.leftM, startProf.rightM) +
             getExpresswayMedianHalfM(startSeg.laneSpec) +
             0.28,
           archHeightM: VIEW3D_PARAMS.tunnelArchHeightM,
@@ -2163,13 +2504,12 @@ export function collectTunnelPortals(
       const edx = endPrev.x - endSample.x;
       const edy = endPrev.y - endSample.y;
       const elen = Math.hypot(edx, edy) || 1;
-      const endSeg = chain.segments[endSample.segmentIndex] ?? seg;
+      const endSeg = chain.segments[Math.max(0, endIdx - 1 >= startIdx ? samples[endIdx - 1].segmentIndex : samples[startIdx].segmentIndex)] ?? seg;
       const eInX = edx / elen;
       const eInY = edy / elen;
       const eLeftX = eInY;
       const eLeftY = -eInX;
       if (isTwinTunnelSpec(endSeg.laneSpec)) {
-        const isUp = samples[endIdx].designElevationM >= samples[startIdx].designElevationM;
         const layout = getTwinTunnelLayout(endSeg.laneSpec, isUp);
         // 出口側では eIn はトンネル内側向きなので、道路進行方向の左ベクトルは (-eLeftX, -eLeftY)
         portals.push({
@@ -2191,14 +2531,16 @@ export function collectTunnelPortals(
           archHeightM: VIEW3D_PARAMS.tunnelArchHeightM,
         });
       } else {
+        const endProf = getLaneProfile(endSeg.laneSpec, isUp);
+        const endShift = (endProf.leftM - endProf.rightM) * 0.5;
         portals.push({
-          x: endSample.x,
-          y: endSample.y,
+          x: endSample.x - eLeftX * endShift,
+          y: endSample.y - eLeftY * endShift,
           designElev: endSample.designElevationM,
           inDirX: eInX,
           inDirY: eInY,
           halfWidthM:
-            LANE_SPECS[endSeg.laneSpec].widthM * 0.5 +
+            Math.max(endProf.leftM, endProf.rightM) +
             getExpresswayMedianHalfM(endSeg.laneSpec) +
             0.28,
           archHeightM: VIEW3D_PARAMS.tunnelArchHeightM,
@@ -2217,8 +2559,10 @@ export function buildRoadsGroup(
   chains: RoadChain[],
   terrain: TerrainGrid,
   endpoints: StageEndpoints,
+  alignmentCache?: Map<string, AlignmentResult>,
 ): THREE.Group {
   const group = new THREE.Group();
+  const pool = createMaterialPool();
   group.add(
     buildApproachRoad(
       endpoints.startApproachFrom,
@@ -2293,7 +2637,7 @@ export function buildRoadsGroup(
   }
   for (const chain of chains) {
     if (chain.nodes.length < 2 || chain.segments.length < 1) continue;
-    const al = computeChainAlignment(chain, terrain);
+    const al = getCachedAlignment(chain, terrain, alignmentCache);
     for (const s of al.samples) {
       const seg = chain.segments[s.segmentIndex] ?? chain.segments[chain.segments.length - 1];
       if (!seg) continue;
@@ -2310,16 +2654,16 @@ export function buildRoadsGroup(
   }
 
   // 複数チェーン合流・交差点を事前検出し、道路メッシュのスロープ馴染ませ＆交差点ディテール生成に使用
-  const junctions = detectJunctions3D(chains, terrain);
+  const junctions = detectJunctions3D(chains, terrain, alignmentCache, endpoints);
 
   for (const chain of chains) {
     if (chain.nodes.length >= 2 && chain.segments.length >= 1) {
-      group.add(buildSingleChain3D(chain, terrain, pierObstacles, junctions));
+      group.add(buildSingleChain3D(chain, terrain, pierObstacles, junctions, pool, alignmentCache));
     }
   }
 
   for (const junction of junctions) {
-    group.add(buildJunction3D(junction, terrain));
+    group.add(buildJunction3D(junction, terrain, pool));
   }
 
   return group;
@@ -2336,6 +2680,8 @@ export interface JunctionArm3D {
   halfWidthM: number;
   laneSpec: LaneSpecId;
   structureType: StructureType;
+  /** 交差点中心に対する通行方向（'both': 双方向, 'out': 中心→外, 'in': 外→中心） */
+  flowDir: 'both' | 'in' | 'out';
 }
 
 export interface Junction3D {
@@ -2361,13 +2707,43 @@ export function evalJunctionPlaneElev(
 }
 
 /**
+ * 交差点傾斜平面を反映した路面標高を返す（車両配置を坂道交差点と一致させるため）。
+ */
+export function evaluateJunctionSurfaceElevation(
+  wx: number,
+  wy: number,
+  baseElev: number,
+  junctions: Junction3D[],
+): number {
+  let elev = baseElev;
+  const smoothstepLocal = (t: number): number => {
+    const c = Math.max(0, Math.min(1, t));
+    return c * c * (3 - 2 * c);
+  };
+  for (const j of junctions) {
+    const dist = Math.hypot(wx - j.x, wy - j.y);
+    const coreR = j.patchRadiusM + 6.0;
+    const blendSpan = 16.0;
+    if (dist >= coreR + blendSpan) continue;
+    const planeElev = evalJunctionPlaneElev(j, wx, wy);
+    if (Math.abs(baseElev - planeElev) > 4.5) continue;
+    const w = dist <= coreR ? 1.0 : 1.0 - smoothstepLocal((dist - coreR) / blendSpan);
+    elev = elev * (1 - w) + planeElev * w;
+  }
+  return elev;
+}
+
+/**
  * 複数チェーンが合流・交差して3枝以上になるノードを交差点として検出する（トンネル内は除外）。
  */
 export function detectJunctions3D(
   chains: RoadChain[],
   terrain: TerrainGrid,
+  alignmentCache?: Map<string, AlignmentResult>,
+  endpoints?: StageEndpoints,
 ): Junction3D[] {
   interface RawArm {
+    chainId: string;
     x: number;
     y: number;
     designElev: number;
@@ -2377,12 +2753,69 @@ export function detectJunctions3D(
     halfWidthM: number;
     laneSpec: LaneSpecId;
     structureType: StructureType;
+    flowDir: 'both' | 'in' | 'out';
   }
 
   const rawArms: RawArm[] = [];
+  if (endpoints) {
+    const pushApproachArm = (
+      x: number,
+      y: number,
+      outDirX: number,
+      outDirY: number,
+      laneSpec: LaneSpecId,
+    ) => {
+      const halfWidthM =
+        LANE_SPECS[laneSpec].widthM * 0.5 + getExpresswayMedianHalfM(laneSpec);
+      const len = Math.hypot(outDirX, outDirY) || 1;
+      rawArms.push({
+        chainId: '__approach__',
+        x,
+        y,
+        designElev: sampleTerrain(terrain, x, y).elevationM,
+        dirX: outDirX / len,
+        dirY: outDirY / len,
+        outGrade: 0,
+        halfWidthM,
+        laneSpec,
+        structureType: 'earthwork',
+        flowDir: 'both',
+      });
+    };
+    pushApproachArm(
+      endpoints.start.x,
+      endpoints.start.y,
+      -endpoints.startTangent.x,
+      -endpoints.startTangent.y,
+      endpoints.approachLaneSpec,
+    );
+    pushApproachArm(
+      endpoints.end.x,
+      endpoints.end.y,
+      endpoints.endTangent.x,
+      endpoints.endTangent.y,
+      endpoints.approachLaneSpec,
+    );
+    if (endpoints.expressway) {
+      pushApproachArm(
+        endpoints.expressway.start.x,
+        endpoints.expressway.start.y,
+        -endpoints.expressway.startTangent.x,
+        -endpoints.expressway.startTangent.y,
+        endpoints.expressway.approachLaneSpec,
+      );
+      pushApproachArm(
+        endpoints.expressway.end.x,
+        endpoints.expressway.end.y,
+        endpoints.expressway.endTangent.x,
+        endpoints.expressway.endTangent.y,
+        endpoints.expressway.approachLaneSpec,
+      );
+    }
+  }
   for (const chain of chains) {
     if (chain.nodes.length < 2 || chain.segments.length < 1) continue;
-    const al = computeChainAlignment(chain, terrain);
+    const al = getCachedAlignment(chain, terrain, alignmentCache);
     if (al.ips.length < 2) continue;
 
     for (let si = 0; si < chain.segments.length; si++) {
@@ -2444,7 +2877,20 @@ export function detectJunctions3D(
         endOutGrade = -startOutGrade;
       }
 
+      const isOneWay = LANE_SPECS[seg.laneSpec].isOneWay;
+      const startFlowDir: 'both' | 'in' | 'out' = !isOneWay
+        ? 'both'
+        : seg.oneWayReversed
+          ? 'in'
+          : 'out';
+      const endFlowDir: 'both' | 'in' | 'out' = !isOneWay
+        ? 'both'
+        : seg.oneWayReversed
+          ? 'out'
+          : 'in';
+
       rawArms.push({
+        chainId: chain.id,
         x: ip0.x,
         y: ip0.y,
         designElev: ip0.designElevationM,
@@ -2454,8 +2900,10 @@ export function detectJunctions3D(
         halfWidthM,
         laneSpec: seg.laneSpec,
         structureType: seg.structureType,
+        flowDir: startFlowDir,
       });
       rawArms.push({
+        chainId: chain.id,
         x: ip1.x,
         y: ip1.y,
         designElev: ip1.designElevationM,
@@ -2465,6 +2913,7 @@ export function detectJunctions3D(
         halfWidthM,
         laneSpec: seg.laneSpec,
         structureType: seg.structureType,
+        flowDir: endFlowDir,
       });
     }
   }
@@ -2493,27 +2942,35 @@ export function detectJunctions3D(
     // トンネル内の分岐・合流は地上交差点として描かない
     if (cl.some((a) => a.structureType === 'tunnel')) continue;
 
-    // ほぼ同方向（15°以内）の重複枝を整理
-    const uniqueArms: JunctionArm3D[] = [];
+    // 同じチェーン内のほぼ同方向（15°以内）の重複枝のみ整理し、別チェーンの接線分岐は保持する
+    const uniqueEntries: Array<{ chainId: string; arm: JunctionArm3D }> = [];
     for (const a of cl) {
-      const dup = uniqueArms.find(
-        (u) => u.dirX * a.dirX + u.dirY * a.dirY > Math.cos((15 * Math.PI) / 180),
+      const dup = uniqueEntries.find(
+        (u) =>
+          u.chainId === a.chainId &&
+          u.arm.dirX * a.dirX + u.arm.dirY * a.dirY > Math.cos((15 * Math.PI) / 180),
       );
       if (!dup) {
-        uniqueArms.push({
-          dirX: a.dirX,
-          dirY: a.dirY,
-          outGrade: a.outGrade,
-          halfWidthM: a.halfWidthM,
-          laneSpec: a.laneSpec,
-          structureType: a.structureType,
+        uniqueEntries.push({
+          chainId: a.chainId,
+          arm: {
+            dirX: a.dirX,
+            dirY: a.dirY,
+            outGrade: a.outGrade,
+            halfWidthM: a.halfWidthM,
+            laneSpec: a.laneSpec,
+            structureType: a.structureType,
+            flowDir: a.flowDir,
+          },
         });
-      } else if (a.halfWidthM > dup.halfWidthM) {
-        dup.halfWidthM = a.halfWidthM;
-        dup.laneSpec = a.laneSpec;
-        dup.outGrade = a.outGrade;
+      } else if (a.halfWidthM > dup.arm.halfWidthM) {
+        dup.arm.halfWidthM = a.halfWidthM;
+        dup.arm.laneSpec = a.laneSpec;
+        dup.arm.outGrade = a.outGrade;
+        dup.arm.flowDir = a.flowDir;
       }
     }
+    const uniqueArms = uniqueEntries.map((e) => e.arm);
     if (uniqueArms.length < 3) continue;
 
     const avgX = cl.reduce((s, a) => s + a.x, 0) / cl.length;
@@ -2551,21 +3008,28 @@ export function detectJunctions3D(
     const slopeY = throughGrade * uy;
 
     const hasExpressway = uniqueArms.some((a) => LANE_SPECS[a.laneSpec].isExpressway);
+    const bothCount = uniqueArms.filter((a) => a.flowDir === 'both').length;
+    const outCount = uniqueArms.filter((a) => a.flowDir === 'out').length;
+    const inCount = uniqueArms.filter((a) => a.flowDir === 'in').length;
+    // 双方向1本＋互いに逆向きの一方通行2本（流出1・流入1）の3枝は、一般道でも分岐・合流扱い
+    const isOneWaySplit =
+      uniqueArms.length === 3 && bothCount === 1 && outCount === 1 && inCount === 1;
     const generalTwoLaneCount = uniqueArms.filter(
       (a) => !LANE_SPECS[a.laneSpec].isExpressway && a.laneSpec !== 'one_half_lane',
     ).length;
-    const junctionType: JunctionType3D = hasExpressway
-      ? 'expressway_ramp'
-      : generalTwoLaneCount >= 3
-        ? 'signalized'
-        : 'unsignalized_stop';
+    const junctionType: JunctionType3D =
+      hasExpressway || isOneWaySplit
+        ? 'expressway_ramp'
+        : generalTwoLaneCount >= 3
+          ? 'signalized'
+          : 'unsignalized_stop';
 
     // 大型車（最小回転半径12m・内輪差）が曲がっても後輪が道路外に出ない隅切りサイズを確保
     const patchRadiusM =
       junctionType === 'signalized'
         ? Math.max(10.5, Math.min(16.5, maxHalfW + 7.5))
         : junctionType === 'expressway_ramp'
-          ? Math.max(9.0, Math.min(16.0, maxHalfW + 5.5))
+          ? Math.max(12.0, Math.min(22.0, maxHalfW + 8.5))
           : Math.max(6.5, Math.min(12.0, maxHalfW + 3.8));
 
     junctions.push({
@@ -2580,91 +3044,6 @@ export function detectJunctions3D(
     });
   }
   return junctions;
-}
-
-let cachedRoadStopMat: THREE.MeshBasicMaterial | null = null;
-let cachedStopSignMat: THREE.MeshStandardMaterial | null = null;
-
-function getRoadStopMarkingMaterial(): THREE.MeshBasicMaterial {
-  if (cachedRoadStopMat) return cachedRoadStopMat;
-  if (typeof document === 'undefined') {
-    cachedRoadStopMat = new THREE.MeshBasicMaterial({ color: '#f8fafc' });
-    return cachedRoadStopMat;
-  }
-  const canvas = document.createElement('canvas');
-  canvas.width = 128;
-  canvas.height = 256;
-  const ctx = canvas.getContext('2d');
-  if (ctx) {
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = '#f8fafc';
-    ctx.font = '900 66px sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    // 縦書き路面標示「止・ま・れ」
-    ctx.fillText('止', 64, 48);
-    ctx.fillText('ま', 64, 128);
-    ctx.fillText('れ', 64, 208);
-  }
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.needsUpdate = true;
-  cachedRoadStopMat = new THREE.MeshBasicMaterial({
-    map: tex,
-    transparent: true,
-    depthWrite: false,
-  });
-  return cachedRoadStopMat;
-}
-
-function getStopSignFaceMaterial(): THREE.MeshStandardMaterial {
-  if (cachedStopSignMat) return cachedStopSignMat;
-  if (typeof document === 'undefined') {
-    cachedStopSignMat = new THREE.MeshStandardMaterial({ color: '#dc2626', roughness: 0.4 });
-    return cachedStopSignMat;
-  }
-  const canvas = document.createElement('canvas');
-  canvas.width = 256;
-  canvas.height = 256;
-  const ctx = canvas.getContext('2d');
-  if (ctx) {
-    ctx.clearRect(0, 0, 256, 256);
-    // 日本の一時停止標識（赤い逆三角形＋白枠＋白文字「止まれ」）
-    ctx.beginPath();
-    ctx.moveTo(16, 28);
-    ctx.lineTo(240, 28);
-    ctx.lineTo(128, 232);
-    ctx.closePath();
-    ctx.fillStyle = '#dc2626';
-    ctx.fill();
-    ctx.lineWidth = 14;
-    ctx.strokeStyle = '#ffffff';
-    ctx.stroke();
-
-    ctx.beginPath();
-    ctx.moveTo(32, 40);
-    ctx.lineTo(224, 40);
-    ctx.lineTo(128, 214);
-    ctx.closePath();
-    ctx.lineWidth = 5;
-    ctx.strokeStyle = '#dc2626';
-    ctx.stroke();
-
-    ctx.fillStyle = '#ffffff';
-    ctx.font = '900 44px sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('止まれ', 128, 96);
-  }
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.needsUpdate = true;
-  cachedStopSignMat = new THREE.MeshStandardMaterial({
-    map: tex,
-    transparent: true,
-    alphaTest: 0.2,
-    roughness: 0.4,
-    side: THREE.DoubleSide,
-  });
-  return cachedStopSignMat;
 }
 
 /**
@@ -2809,24 +3188,31 @@ function buildSlopedJunctionPatch(
     ring.push(curEntry);
     ring.push(curExit);
 
-    // 隣接する枝の間を2次ベジェ曲線（大型車内輪差対応の大きな隅切りフィレット）で滑らかに接続
-    const midX = (curExit.x + nxtEntry.x) * 0.5;
-    const midY = (curExit.y + nxtEntry.y) * 0.5;
-    const ctrlX = junction.x + (midX - junction.x) * 0.78;
-    const ctrlY = junction.y + (midY - junction.y) * 0.78;
-    const steps = 6;
+    // 隣接する枝の間を接続（接線に近い35°未満の鋭角Y字分岐では自己交差を防ぐため直線接続）
+    const adjDot = cur.dirX * nxt.dirX + cur.dirY * nxt.dirY;
+    const isNearTangent = adjDot > Math.cos((35 * Math.PI) / 180);
     const arc: Array<{ x: number; y: number }> = [curExit];
-    for (let s = 1; s < steps; s++) {
-      const t = s / steps;
-      const omt = 1 - t;
-      const pt = {
-        x: omt * omt * curExit.x + 2 * omt * t * ctrlX + t * t * nxtEntry.x,
-        y: omt * omt * curExit.y + 2 * omt * t * ctrlY + t * t * nxtEntry.y,
-      };
-      ring.push(pt);
-      arc.push(pt);
+    if (isNearTangent) {
+      ring.push(nxtEntry);
+      arc.push(nxtEntry);
+    } else {
+      const midX = (curExit.x + nxtEntry.x) * 0.5;
+      const midY = (curExit.y + nxtEntry.y) * 0.5;
+      const ctrlX = junction.x + (midX - junction.x) * 0.78;
+      const ctrlY = junction.y + (midY - junction.y) * 0.78;
+      const steps = 6;
+      for (let s = 1; s < steps; s++) {
+        const t = s / steps;
+        const omt = 1 - t;
+        const pt = {
+          x: omt * omt * curExit.x + 2 * omt * t * ctrlX + t * t * nxtEntry.x,
+          y: omt * omt * curExit.y + 2 * omt * t * ctrlY + t * t * nxtEntry.y,
+        };
+        ring.push(pt);
+        arc.push(pt);
+      }
+      arc.push(nxtEntry);
     }
-    arc.push(nxtEntry);
     filletArcs.push(arc);
   }
 
@@ -3105,27 +3491,30 @@ function buildVintageJapanSignal(
  * 交差点・分岐合流の3Dメッシュを構築する。
  * すべての盤面・路面標示を通過側基準の傾斜平面に沿って生成するため、坂道でも浮き・めり込みが発生しない。
  */
-function buildJunction3D(junction: Junction3D, terrain: TerrainGrid): THREE.Group {
+function buildJunction3D(
+  junction: Junction3D,
+  terrain: TerrainGrid,
+  pool: MaterialPool,
+): THREE.Group {
   const g = new THREE.Group();
   const patchLift = VIEW3D_PARAMS.roadSurfaceLiftM + 0.025;
   const markLift = VIEW3D_PARAMS.roadSurfaceLiftM + VIEW3D_PARAMS.markingLiftM + 0.02;
 
-  const asphaltMat = new THREE.MeshStandardMaterial({
-    color: '#3f4854',
+  const asphaltMat = pool.std('#3f4854', {
     roughness: 0.88,
     metalness: 0.02,
     side: THREE.DoubleSide,
   });
-  const whiteMat = new THREE.MeshBasicMaterial({ color: '#f8fafc', side: THREE.DoubleSide });
-  const poleMat = new THREE.MeshStandardMaterial({ color: '#94a3b8', roughness: 0.5, metalness: 0.45 });
+  const whiteMat = pool.basic('#f8fafc', THREE.DoubleSide);
+  const poleMat = pool.std('#94a3b8', { roughness: 0.5, metalness: 0.45 });
 
-  // 1. 高速道路の分岐・合流（交差点は作らず、傾斜追従の接続舗装＋下部構造とノーズゼブラのみ）
+  // 1. 高速道路の分岐・合流（交差点は作らず、傾斜追従Y字テーパー舗装＋下部構造＋外枠付き白ゼブラ）
   if (junction.junctionType === 'expressway_ramp') {
     const expPatch = buildSlopedJunctionPatch(terrain, junction, patchLift, asphaltMat);
     g.add(expPatch.mesh);
     g.add(buildJunctionSubstructure(terrain, junction, expPatch.ring, expPatch.filletArcs, patchLift));
 
-    // 最も鋭角に交わる2枝の間に白い合流ノーズゼブラ帯を傾斜平面沿いに配置
+    // 最も鋭角に交わる2枝の間に V字型の白い外枠実線＋内部シェブロン（ゼブラ帯）を傾斜平面沿いに描画
     let bestI = -1;
     let bestJ = -1;
     let maxDot = -Infinity;
@@ -3141,16 +3530,57 @@ function buildJunction3D(junction: Junction3D, terrain: TerrainGrid): THREE.Grou
         }
       }
     }
-    if (bestI >= 0 && bestJ >= 0 && maxDot > -0.35) {
+    if (bestI >= 0 && bestJ >= 0 && maxDot > 0.0) {
       const bx = junction.arms[bestI].dirX + junction.arms[bestJ].dirX;
       const by = junction.arms[bestI].dirY + junction.arms[bestJ].dirY;
       const bl = Math.hypot(bx, by);
       if (bl > 0.1) {
         const ux = bx / bl;
         const uy = by / bl;
-        for (let k = 0; k < 5; k++) {
-          const dist = 3.2 + k * 2.1;
-          const stripeW = 0.8 + k * 0.55;
+        const lx = -uy;
+        const ly = ux;
+        const startDist = 2.5;
+        const endDist = junction.patchRadiusM + 3.5;
+        const spanDist = Math.max(4, endDist - startDist);
+        const startHalfW = 0.25;
+        const endHalfW = Math.min(3.6, Math.max(1.8, junction.patchRadiusM * 0.2));
+
+        // 外枠実線（左右2本のV字ライン）
+        const buildBorderLine = (side: 1 | -1) => {
+          const p0x = junction.x + ux * startDist + lx * (side * startHalfW);
+          const p0y = junction.y + uy * startDist + ly * (side * startHalfW);
+          const p1x = junction.x + ux * endDist + lx * (side * endHalfW);
+          const p1y = junction.y + uy * endDist + ly * (side * endHalfW);
+          const mx = (p0x + p1x) * 0.5;
+          const my = (p0y + p1y) * 0.5;
+          const dx = p1x - p0x;
+          const dy = p1y - p0y;
+          const segLen = Math.hypot(dx, dy);
+          if (segLen < 0.2) return;
+          g.add(
+            buildArmAlignedSlopedQuad(
+              terrain,
+              junction,
+              mx,
+              my,
+              dx / segLen,
+              dy / segLen,
+              0.28,
+              segLen,
+              markLift + 0.004,
+              whiteMat,
+            ),
+          );
+        };
+        buildBorderLine(1);
+        buildBorderLine(-1);
+
+        // V字シェブロン（ゼブラ帯：先端から外側へ向かって徐々に幅を広げる）
+        const stripeCount = 6;
+        for (let k = 0; k < stripeCount; k++) {
+          const t = (k + 0.6) / (stripeCount + 0.3);
+          const dist = startDist + spanDist * t;
+          const stripeHalfW = Math.max(0.25, startHalfW + (endHalfW - startHalfW) * t - 0.14);
           g.add(
             buildArmAlignedSlopedQuad(
               terrain,
@@ -3159,8 +3589,8 @@ function buildJunction3D(junction: Junction3D, terrain: TerrainGrid): THREE.Grou
               junction.y + uy * dist,
               ux,
               uy,
-              stripeW,
-              0.55,
+              stripeHalfW * 2,
+              0.52,
               markLift,
               whiteMat,
             ),
@@ -3292,8 +3722,8 @@ function buildJunction3D(junction: Junction3D, terrain: TerrainGrid): THREE.Grou
 
   // 4. 1.5車線が合流する無信号交差点 → 分岐側に傾斜追従の停止線＋路面「止まれ」＋「止まれ」標識
   const stopBranchIndices = pickStopBranchArmIndices(junction.arms);
-  const roadStopMat = getRoadStopMarkingMaterial();
-  const stopSignMat = getStopSignFaceMaterial();
+  const roadStopMat = pool.roadStopMat();
+  const stopSignMat = pool.stopSignMat();
 
   junction.arms.forEach((arm, armIdx) => {
     const leftX = -arm.dirY;

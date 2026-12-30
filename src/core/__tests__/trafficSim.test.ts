@@ -6,6 +6,7 @@ import {
   buildDriveProfile,
   buildTrafficRoster,
   computeTargetSpeedKmh,
+  getAllowedDirections,
   resolveLanePlacement,
   sampleDriveState,
   stepTrafficCars,
@@ -183,5 +184,59 @@ describe('trafficSim', () => {
     expect(midState).not.toBeNull();
     expect(midState!.speedKmh).toBeGreaterThan(0);
     expect(midState!.lateralG).toBeGreaterThanOrEqual(0);
+  });
+
+  it('一方通行ルートでは許可された進行方向のみ車両を生成する', () => {
+    const fwdDirs = getAllowedDirections([
+      { segmentIndex: 0, laneSpec: 'oneway_two_lane', structureType: 'earthwork' },
+    ]);
+    expect(fwdDirs).toEqual(['forward']);
+    const fwdRoster = buildTrafficRoster(
+      { demandVehPerHour: 600, requiredVehicles: ['standard'] },
+      fwdDirs,
+    );
+    expect(fwdRoster.every((r) => r.direction === 'forward')).toBe(true);
+
+    const revDirs = getAllowedDirections([
+      {
+        segmentIndex: 0,
+        laneSpec: 'exp_oneway_two_lane',
+        structureType: 'earthwork',
+        oneWayReversed: true,
+      },
+    ]);
+    expect(revDirs).toEqual(['reverse']);
+    const revRoster = buildTrafficRoster(
+      { demandVehPerHour: 600, requiredVehicles: ['standard'] },
+      revDirs,
+    );
+    expect(revRoster.every((r) => r.direction === 'reverse')).toBe(true);
+  });
+
+  it('速度差の大きい追いつき時でも最終衝突ガードでめり込み・追い抜きを防止する', () => {
+    const stoppedAhead: TrafficCarState = {
+      id: 'ahead',
+      vehicleType: 'large',
+      direction: 'forward',
+      profile: makeFlatProfile('large', 10, 'main'),
+      distanceM: 112,
+      currentSpeedKmh: 10,
+      isFollowing: false,
+    };
+    const fastBehind: TrafficCarState = {
+      id: 'behind',
+      vehicleType: 'standard',
+      direction: 'forward',
+      profile: makeFlatProfile('standard', 100, 'main'),
+      distanceM: 100,
+      currentSpeedKmh: 100,
+      isFollowing: false,
+    };
+
+    const cars = [stoppedAhead, fastBehind];
+    stepTrafficCars(cars, 0.5);
+    expect(fastBehind.distanceM).toBeLessThan(stoppedAhead.distanceM);
+    expect(stoppedAhead.distanceM - fastBehind.distanceM).toBeGreaterThanOrEqual(8.0);
+    expect(fastBehind.isFollowing).toBe(true);
   });
 });

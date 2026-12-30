@@ -139,7 +139,7 @@ export const ProfileChart: React.FC<ProfileChartProps> = ({
       ctx.fillText(`${Math.round(el)}m`, 6, y + 3);
     }
 
-    // 距離目盛り
+    // 距離目盛り（末尾ラベルが右端からはみ出さないよう textAlign を調整）
     const xSteps = 5;
     for (let i = 0; i <= xSteps; i++) {
       const st = (totalLen * i) / xSteps;
@@ -148,8 +148,10 @@ export const ProfileChart: React.FC<ProfileChartProps> = ({
       ctx.moveTo(x, padT);
       ctx.lineTo(x, padT + plotH);
       ctx.stroke();
-      ctx.fillText(`${Math.round(st)}m`, x - 14, height - 6);
+      ctx.textAlign = i === xSteps ? 'right' : i === 0 ? 'left' : 'center';
+      ctx.fillText(`${Math.round(st)}m`, x, height - 6);
     }
+    ctx.textAlign = 'left';
 
     // 地表断面（塗り＋線）
     ctx.beginPath();
@@ -162,14 +164,16 @@ export const ProfileChart: React.FC<ProfileChartProps> = ({
     ctx.fillStyle = 'rgba(134, 168, 118, 0.28)';
     ctx.fill();
 
-    ctx.beginPath();
-    ctx.moveTo(toX(samples[0].stationM), toY(samples[0].groundElevationM));
     for (let k = 1; k < samples.length; k++) {
-      ctx.lineTo(toX(samples[k].stationM), toY(samples[k].groundElevationM));
+      const a = samples[k - 1];
+      const b = samples[k];
+      ctx.beginPath();
+      ctx.moveTo(toX(a.stationM), toY(a.groundElevationM));
+      ctx.lineTo(toX(b.stationM), toY(b.groundElevationM));
+      ctx.strokeStyle = a.isSea || b.isSea ? '#2b7cb3' : '#4d7c0f';
+      ctx.lineWidth = a.isSea || b.isSea ? 2.5 : 1.5;
+      ctx.stroke();
     }
-    ctx.strokeStyle = '#4d7c0f';
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
 
     // 計画ノード縦点線＋区間番号
     ctx.save();

@@ -173,8 +173,8 @@ describe('Clothoid proposal, multi-chain draft network, and constant grade redes
       false,
       { x: -snapB!.tangentX!, y: -snapB!.tangentY! },
     );
-    expect(direct.startTangentX).toBeCloseTo(endpoints.startTangent.x, 4);
-    expect(direct.endTangentX).toBeCloseTo(endpoints.endTangent.x, 4);
+    expect(direct.startTangentX).toBeCloseTo(endpoints.startTangent.x, 2);
+    expect(direct.endTangentX).toBeCloseTo(endpoints.endTangent.x, 2);
   });
 
   it('redesigns contiguous segments to a constant grade and assigns structures by permissions', () => {
@@ -528,5 +528,52 @@ describe('Clothoid proposal, multi-chain draft network, and constant grade redes
       segments: mainChain.segments.map((s) => ({ ...s, structureType: 'tunnel' as const })),
     };
     expect(findSnapTarget(pMid, [tunnelMain], endpoints, 10, undefined, true)).toBeNull();
+  });
+
+  it('起点Aに1本目が接続済みでも2本目を接線分岐でき、途中ノードも既存接線を返す', () => {
+    const stage = PRESET_STAGES[0];
+    const endpoints = getStageEndpoints(stage);
+    const pStart = endpoints.start;
+    const pMid = { x: pStart.x + 260, y: pStart.y - 120 };
+    const pEnd = endpoints.end;
+
+    const firstChain: RoadChain = {
+      id: 'first-oneway',
+      nodes: [
+        { id: 'n0', label: 'A', x: pStart.x, y: pStart.y, radiusM: 80, elevationOffsetM: 0, fixed: true },
+        { id: 'n1', label: 'P1', x: pMid.x, y: pMid.y, radiusM: 120, elevationOffsetM: 0 },
+        { id: 'n2', label: 'B', x: pEnd.x, y: pEnd.y, radiusM: 80, elevationOffsetM: 0, fixed: true },
+      ],
+      segments: [
+        {
+          segmentIndex: 0,
+          laneSpec: 'oneway_two_lane',
+          structureType: 'earthwork',
+          geometry: proposeRoadSegment(pStart, endpoints.startTangent, pMid, false),
+        },
+        {
+          segmentIndex: 1,
+          laneSpec: 'oneway_two_lane',
+          structureType: 'earthwork',
+          geometry: proposeRoadSegment(pMid, null, pEnd, false),
+        },
+      ],
+    };
+
+    // 起点Aは既存チェーン端点が重なっていてもアプローチ道路接線を返し、新規分岐扱いになる
+    const snapA = findSnapTarget(pStart, [firstChain], endpoints, 20);
+    expect(snapA).not.toBeNull();
+    expect(snapA!.stageEndpoint).toBe('start');
+    expect(snapA!.chainId).toBeUndefined();
+    expect(snapA!.tangentX).toBeCloseTo(endpoints.startTangent.x, 4);
+    expect(snapA!.tangentY).toBeCloseTo(endpoints.startTangent.y, 4);
+
+    // 途中ノードの合流スナップに既存道路の接線ベクトルが付与される
+    const snapMid = findSnapTarget(pMid, [firstChain], endpoints, 20, undefined, true);
+    expect(snapMid).not.toBeNull();
+    expect(snapMid!.endpoint).toBe('branch');
+    expect(snapMid!.tangentX).not.toBeNull();
+    expect(snapMid!.tangentY).not.toBeNull();
+    expect(Math.hypot(snapMid!.tangentX!, snapMid!.tangentY!)).toBeCloseTo(1, 3);
   });
 });

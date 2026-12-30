@@ -215,6 +215,27 @@ export function computeTargetSpeedKmh(
 }
 
 /**
+ * ルートのセグメント構成から許可される走行方向を返す。
+ * 一方通行区間を含む場合は許可された単方向のみ返す（逆走防止）。
+ */
+export function getAllowedDirections(segments: SegmentConfig[]): DriveDirection[] {
+  let hasForwardOnly = false;
+  let hasReverseOnly = false;
+  for (const seg of segments) {
+    if (!LANE_SPECS[seg.laneSpec].isOneWay) continue;
+    if (seg.oneWayReversed) {
+      hasReverseOnly = true;
+    } else {
+      hasForwardOnly = true;
+    }
+  }
+  if (hasForwardOnly && !hasReverseOnly) return ['forward'];
+  if (hasReverseOnly && !hasForwardOnly) return ['reverse'];
+  if (hasForwardOnly && hasReverseOnly) return ['forward'];
+  return ['forward', 'reverse'];
+}
+
+/**
  * 測点列と区間設定から、加減速（物理制限）を反映した滑らかな走行プロファイルを生成する。
  */
 export function buildDriveProfile(
@@ -256,8 +277,11 @@ export function buildDriveProfile(
   const ordered = direction === 'forward' ? rawSamples : [...rawSamples].reverse();
   const points: DrivePoint[] = [];
 
-  // 各セグメントの走行順での開始・終了測点と基準 laneOffsetM を事前計算（道幅テーパーと同期させる）
-  const segStationBounds = new Map<number, { startM: number; endM: number; laneOffsetM: number }>();
+  // 各セグメントの走行順での開始・終了測点・基準 laneOffsetM・構造種別を事前計算（道幅テーパーと同期させる）
+  const segStationBounds = new Map<
+    number,
+    { startM: number; endM: number; laneOffsetM: number; laneSpec: LaneSpecId; structureType: StructureType }
+  >();
   for (let i = 0; i < ordered.length; i++) {
     const s = ordered[i];
     const stM = direction === 'forward' ? s.stationM : totalLengthM - s.stationM;
@@ -275,11 +299,26 @@ export function buildDriveProfile(
 
     const cur = segStationBounds.get(s.segmentIndex);
     if (!cur) {
-      segStationBounds.set(s.segmentIndex, { startM: stM, endM: stM, laneOffsetM: baseOffset });
+      segStationBounds.set(s.segmentIndex, {
+        startM: stM,
+        endM: stM,
+        laneOffsetM: baseOffset,
+        laneSpec,
+        structureType,
+      });
     } else {
       cur.endM = stM;
     }
   }
+
+  const isTwinTunnelSeg = (b?: { laneSpec: LaneSpecId; structureType: StructureType }) =>
+    Boolean(
+      b &&
+        b.structureType === 'tunnel' &&
+        (b.laneSpec === 'four_lane' ||
+          b.laneSpec === 'exp_four_lane' ||
+          b.laneSpec === 'exp_five_lane_climbing'),
+    );
 
   const smoothstep = (t: number): number => {
     const c = Math.max(0, Math.min(1, t));
@@ -310,11 +349,11 @@ export function buildDriveProfile(
     );
 
     // 道幅変化テーパー（taperLen = min(42m, segLen*0.28)）と完全同期してシームレスに車線移動
+    // 双設トンネルの坑口では非トンネル側 35m の間で 100% 遷移させ、中壁へのめり込みを防止
     let laneOffsetM = placement.laneOffsetM;
     const bounds = segStationBounds.get(s.segmentIndex);
     if (bounds) {
       const segLen = Math.max(1, bounds.endM - bounds.startM);
-      const taperLen = Math.min(42, segLen * 0.28);
       const dFromStart = stationM - bounds.startM;
       const dFromEnd = bounds.endM - stationM;
 
@@ -322,15 +361,35 @@ export function buildDriveProfile(
       const nextSegIdx = direction === 'forward' ? s.segmentIndex + 1 : s.segmentIndex - 1;
       const prevBounds = segStationBounds.get(prevSegIdx);
       const nextBounds = segStationBounds.get(nextSegIdx);
+      const curIsTwin = isTwinTunnelSeg(bounds);
+      const prevIsTwin = isTwinTunnelSeg(prevBounds);
+      const nextIsTwin = isTwinTunnelSeg(nextBounds);
 
-      if (prevBounds && Math.abs(prevBounds.laneOffsetM - bounds.laneOffsetM) > 0.05 && dFromStart < taperLen) {
-        const t = smoothstep(dFromStart / Math.max(1, taperLen));
-        const mid = (prevBounds.laneOffsetM + bounds.laneOffsetM) * 0.5;
-        laneOffsetM = mid + (bounds.laneOffsetM - mid) * t;
-      } else if (nextBounds && Math.abs(nextBounds.laneOffsetM - bounds.laneOffsetM) > 0.05 && dFromEnd < taperLen) {
-        const t = smoothstep(dFromEnd / Math.max(1, taperLen));
-        const mid = (nextBounds.laneOffsetM + bounds.laneOffsetM) * 0.5;
-        laneOffsetM = mid + (bounds.laneOffsetM - mid) * t;
+      if (prevBounds && Math.abs(prevBounds.laneOffsetM - bounds.laneOffsetM) > 0.05) {
+        if (prevIsTwin && !curIsTwin && dFromStart < 35) {
+          const t = smoothstep(dFromStart / 35);
+          laneOffsetM = prevBounds.laneOffsetM + (bounds.laneOffsetM - prevBounds.laneOffsetM) * t;
+        } else if (!prevIsTwin && !curIsTwin) {
+          const taperLen = Math.min(42, segLen * 0.28);
+          if (dFromStart < taperLen) {
+            const t = smoothstep(dFromStart / Math.max(1, taperLen));
+            const mid = (prevBounds.laneOffsetM + bounds.laneOffsetM) * 0.5;
+            laneOffsetM = mid + (bounds.laneOffsetM - mid) * t;
+          }
+        }
+      }
+      if (nextBounds && Math.abs(nextBounds.laneOffsetM - bounds.laneOffsetM) > 0.05) {
+        if (nextIsTwin && !curIsTwin && dFromEnd < 35) {
+          const t = smoothstep(1 - dFromEnd / 35);
+          laneOffsetM = bounds.laneOffsetM + (nextBounds.laneOffsetM - bounds.laneOffsetM) * t;
+        } else if (!nextIsTwin && !curIsTwin) {
+          const taperLen = Math.min(42, segLen * 0.28);
+          if (dFromEnd < taperLen) {
+            const t = smoothstep(dFromEnd / Math.max(1, taperLen));
+            const mid = (nextBounds.laneOffsetM + bounds.laneOffsetM) * 0.5;
+            laneOffsetM = mid + (bounds.laneOffsetM - mid) * t;
+          }
+        }
       }
     }
 
@@ -457,10 +516,14 @@ export function sampleDriveState(profile: DriveProfile, distanceM: number): Samp
 
 /**
  * ステージの交通需要・必須車種に応じて 3D 走行車両の台数と車種構成を決定する。
+ * allowedDirections が単方向（一方通行）の場合はその方向のみ生成する。
  */
 export function buildTrafficRoster(
   stage: Pick<StageDefinition, 'demandVehPerHour' | 'requiredVehicles'>,
+  allowedDirections: DriveDirection[] = ['forward', 'reverse'],
 ): Array<{ vehicleType: VehicleType; direction: DriveDirection }> {
+  const dirs: DriveDirection[] =
+    allowedDirections.length > 0 ? allowedDirections : ['forward', 'reverse'];
   const count = Math.max(6, Math.min(20, Math.round(stage.demandVehPerHour / 100) + 4));
   const hasLarge = stage.requiredVehicles.includes('large');
   const hasMedium = stage.requiredVehicles.includes('medium');
@@ -479,7 +542,7 @@ export function buildTrafficRoster(
   for (let i = 0; i < count; i++) {
     roster.push({
       vehicleType: pool[i % pool.length],
-      direction: i % 2 === 0 ? 'forward' : 'reverse',
+      direction: dirs[i % dirs.length],
     });
   }
   return roster;
@@ -566,7 +629,8 @@ export function stepTrafficCars(cars: TrafficCarState[], dtSec: number): void {
     }
   }
 
-  // 距離と速度を一括反映（同一レーンの追い抜き・めり込みを最終ガード）
+  // 距離と速度を一括反映
+  const prevDist = cars.map((c) => c.distanceM);
   for (let i = 0; i < cars.length; i++) {
     const car = cars[i];
     if (car.profile.totalLengthM <= 1) continue;
@@ -575,6 +639,42 @@ export function stepTrafficCars(cars: TrafficCarState[], dtSec: number): void {
     car.distanceM += (car.currentSpeedKmh / 3.6) * dtSec;
     if (car.distanceM >= car.profile.totalLengthM) {
       car.distanceM -= car.profile.totalLengthM;
+    }
+  }
+
+  // 最終衝突ガード：同一方向・同一レーンの前走車を追い抜いたりめり込んだりしないよう距離をクランプ
+  const minClearanceM = 1.5;
+  for (let i = 0; i < cars.length; i++) {
+    const car = cars[i];
+    const st = states[i];
+    if (!st || car.profile.totalLengthM <= 1) continue;
+    const totalLen = car.profile.totalLengthM;
+    const lenSelf = VIEW3D_PARAMS.vehicleLengthM[car.vehicleType];
+
+    for (let j = 0; j < cars.length; j++) {
+      if (i === j) continue;
+      const ahead = cars[j];
+      if (ahead.direction !== car.direction) continue;
+      const aheadSt = states[j];
+      if (!aheadSt || aheadSt.laneId !== st.laneId) continue;
+
+      let prevGap = prevDist[j] - prevDist[i];
+      if (prevGap <= 0) prevGap += totalLen;
+      // 元々十分後方にいた車だけをチェック（ラップ直前の誤判定防止）
+      if (prevGap > totalLen * 0.5) continue;
+
+      const minCenterDist = (lenSelf + VIEW3D_PARAMS.vehicleLengthM[ahead.vehicleType]) * 0.5 + minClearanceM;
+      let newGap = ahead.distanceM - car.distanceM;
+      if (newGap < -totalLen * 0.5) newGap += totalLen;
+
+      if (newGap < minCenterDist) {
+        let clampedDist = ahead.distanceM - minCenterDist;
+        while (clampedDist < 0) clampedDist += totalLen;
+        while (clampedDist >= totalLen) clampedDist -= totalLen;
+        car.distanceM = clampedDist;
+        car.currentSpeedKmh = Math.min(car.currentSpeedKmh, ahead.currentSpeedKmh);
+        car.isFollowing = true;
+      }
     }
   }
 }

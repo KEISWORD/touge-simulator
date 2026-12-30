@@ -73,10 +73,12 @@ export function evaluateStructures(
     let slopeRiskCostM = 0;
     let maxFillClearanceM = 0;
     let maxCutDepthM = 0;
+    let hasSeaSample = false;
 
     // 測点ペアごとに微小延長 ds で積分する
     for (let k = 0; k < segSamples.length; k++) {
       const s = segSamples[k];
+      if (s.isSea) hasSeaSample = true;
       geologyCounts[s.geology] += 1;
       slopeSum += s.slopeDeg;
       if (s.radiusM < minRadiusM) minRadiusM = s.radiusM;
@@ -133,19 +135,23 @@ export function evaluateStructures(
       } else if (config.structureType === 'bridge') {
         const pierHeight = Math.max(0, fillHeight);
         const pierAdd = pierHeight * STRUCTURE_PARAMS.bridgePierCostPerMHeight;
+        const marineFactor = s.isSea ? 1.2 : 1.0;
         stepCostM =
           (STRUCTURE_PARAMS.bridgeBaseCostPerM + pierAdd) *
           lane.costWidthMultiplier *
           geo.bridgeFoundationFactor *
+          marineFactor *
           ds;
         stepSlopeRiskM = stepCostM * (excessSlopeDeg * 0.008 * geo.slopeRiskFactor);
         stepCostM += stepSlopeRiskM;
       } else {
-        // tunnel
+        // tunnel（海底トンネルは掘削費割増）
+        const submarineFactor = s.isSea ? 1.25 : 1.0;
         const base =
           STRUCTURE_PARAMS.tunnelBaseCostPerM *
           lane.costWidthMultiplier *
           geo.tunnelCostFactor *
+          submarineFactor *
           ds;
         stepCostM = base;
       }
@@ -213,6 +219,7 @@ export function evaluateStructures(
       avgSpeedKmh,
       maxFillClearanceM,
       maxCutDepthM,
+      hasSeaSample,
     });
   }
 

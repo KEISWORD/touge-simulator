@@ -1,13 +1,9 @@
 import React, { useRef } from 'react';
 import type { StageDefinition } from '../core/types';
-import type { DifficultyLevel } from '../stages/generator';
 
 interface ToolbarProps {
-  mode: 'preset' | 'random';
   presets: StageDefinition[];
   selectedPresetId: string;
-  randomSeed: string;
-  difficulty: DifficultyLevel;
   showContours: boolean;
   showSlope: boolean;
   showDetailTable: boolean;
@@ -15,11 +11,6 @@ interface ToolbarProps {
   canUndo: boolean;
   canRedo: boolean;
   onSelectPreset: (stageId: string) => void;
-  onSwitchToRandom: () => void;
-  onChangeSeed: (seed: string) => void;
-  onChangeDifficulty: (diff: DifficultyLevel) => void;
-  onGenerateRandom: () => void;
-  onCopySeed: () => void;
   onExportJson: () => void;
   onImportJson: (text: string) => void;
   onToggleContours: () => void;
@@ -32,11 +23,8 @@ interface ToolbarProps {
 }
 
 export const Toolbar: React.FC<ToolbarProps> = ({
-  mode,
   presets,
   selectedPresetId,
-  randomSeed,
-  difficulty,
   showContours,
   showSlope,
   showDetailTable,
@@ -44,11 +32,6 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   canUndo,
   canRedo,
   onSelectPreset,
-  onSwitchToRandom,
-  onChangeSeed,
-  onChangeDifficulty,
-  onGenerateRandom,
-  onCopySeed,
   onExportJson,
   onImportJson,
   onToggleContours,
@@ -80,49 +63,15 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         <strong>峠越えシミュレーション</strong>
         <select
           className="toolbar-select"
-          value={mode === 'preset' ? selectedPresetId : '__random__'}
-          onChange={(e) => {
-            if (e.target.value === '__random__') {
-              onSwitchToRandom();
-            } else {
-              onSelectPreset(e.target.value);
-            }
-          }}
+          value={selectedPresetId}
+          onChange={(e) => onSelectPreset(e.target.value)}
         >
           {presets.map((p) => (
             <option key={p.id} value={p.id}>
               {p.name}
             </option>
           ))}
-          <option value="__random__">ランダム生成</option>
         </select>
-
-        {mode === 'random' && (
-          <div className="random-controls">
-            <input
-              type="text"
-              className="seed-input"
-              value={randomSeed}
-              placeholder="シード文字列"
-              onChange={(e) => onChangeSeed(e.target.value)}
-            />
-            <select
-              className="toolbar-select"
-              value={difficulty}
-              onChange={(e) => onChangeDifficulty(e.target.value as DifficultyLevel)}
-            >
-              <option value="easy">初級</option>
-              <option value="normal">中級</option>
-              <option value="hard">上級</option>
-            </select>
-            <button type="button" className="btn-toggle" onClick={onGenerateRandom}>
-              生成
-            </button>
-            <button type="button" className="btn-toggle" onClick={onCopySeed}>
-              コピー
-            </button>
-          </div>
-        )}
       </div>
 
       <div className="toolbar-actions">

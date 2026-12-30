@@ -39,6 +39,7 @@ interface PolySample {
   designZ: number;
   groundZ: number;
   clearanceM: number;
+  isSea: boolean;
 }
 
 interface StructureRun {
@@ -50,8 +51,18 @@ interface StructureRun {
 
 function classifyClearance(
   clearanceM: number,
+  isSea: boolean,
   options: GradeRedesignOptions,
 ): StructureType {
+  if (isSea) {
+    if (options.allowTunnel && clearanceM < -STRUCTURE_PARAMS.autoTunnelCutThresholdM) {
+      return 'tunnel';
+    }
+    if (options.allowBridge) {
+      return 'bridge';
+    }
+    return 'earthwork';
+  }
   if (options.allowBridge && clearanceM > STRUCTURE_PARAMS.autoBridgeFillThresholdM) {
     return 'bridge';
   }
@@ -149,15 +160,16 @@ function splitSegmentByStructure(
   const baseSamples: PolySample[] = rawPts.map((p, i) => {
     const t = cumRaw[i] / totalLen;
     const designZ = z0 + (z1 - z0) * t;
-    const groundZ = sampleTerrain(terrain, p.x, p.y).elevationM;
+    const ts = sampleTerrain(terrain, p.x, p.y);
     return {
       x: p.x,
       y: p.y,
       radiusM: p.radiusM,
       cumM: cumRaw[i],
       designZ,
-      groundZ,
-      clearanceM: designZ - groundZ,
+      groundZ: ts.elevationM,
+      clearanceM: designZ - ts.elevationM,
+      isSea: Boolean(ts.isSea),
     };
   });
 
@@ -181,13 +193,17 @@ function splitSegmentByStructure(
         }
       }
     }
+    // 海岸線境界（陸⇄海）の分割点を挿入
+    if (a.isSea !== b.isSea) {
+      crossings.push(0.5);
+    }
     crossings.sort((u, v) => u - v);
     for (const ratio of crossings) {
       const ix = a.x + (b.x - a.x) * ratio;
       const iy = a.y + (b.y - a.y) * ratio;
       const icum = a.cumM + (b.cumM - a.cumM) * ratio;
       const idesign = a.designZ + (b.designZ - a.designZ) * ratio;
-      const iground = sampleTerrain(terrain, ix, iy).elevationM;
+      const its = sampleTerrain(terrain, ix, iy);
       const irad =
         Number.isFinite(a.radiusM) && Number.isFinite(b.radiusM)
           ? a.radiusM + (b.radiusM - a.radiusM) * ratio
@@ -200,8 +216,9 @@ function splitSegmentByStructure(
         radiusM: irad,
         cumM: icum,
         designZ: idesign,
-        groundZ: iground,
-        clearanceM: idesign - iground,
+        groundZ: its.elevationM,
+        clearanceM: idesign - its.elevationM,
+        isSea: Boolean(its.isSea),
       });
     }
     refined.push(b);
@@ -211,7 +228,8 @@ function splitSegmentByStructure(
   let runs: StructureRun[] = [];
   for (let i = 1; i < refined.length; i++) {
     const midCl = (refined[i - 1].clearanceM + refined[i].clearanceM) * 0.5;
-    const st = classifyClearance(midCl, options);
+    const midSea = refined[i - 1].isSea || refined[i].isSea;
+    const st = classifyClearance(midCl, midSea, options);
     const edgeLen = refined[i].cumM - refined[i - 1].cumM;
     const last = runs[runs.length - 1];
     if (last && last.structure === st) {
@@ -229,13 +247,19 @@ function splitSegmentByStructure(
     changed = false;
     for (let i = 0; i < runs.length; i++) {
       if (runs[i].lengthM < minSplitLen) {
+        const curHasSea = refined
+          .slice(runs[i].startIdx, runs[i].endIdx + 1)
+          .some((s) => s.isSea);
         const prev = i > 0 ? runs[i - 1] : null;
         const next = i < runs.length - 1 ? runs[i + 1] : null;
-        if (prev && (!next || prev.lengthM >= next.lengthM)) {
+        const canMergePrev = Boolean(prev && !(curHasSea && prev.structure === 'earthwork'));
+        const canMergeNext = Boolean(next && !(curHasSea && next.structure === 'earthwork'));
+        if (!canMergePrev && !canMergeNext) continue;
+        if (canMergePrev && prev && (!canMergeNext || !next || prev.lengthM >= next.lengthM)) {
           prev.endIdx = runs[i].endIdx;
           prev.lengthM += runs[i].lengthM;
           runs.splice(i, 1);
-        } else if (next) {
+        } else if (canMergeNext && next) {
           next.startIdx = runs[i].startIdx;
           next.lengthM += runs[i].lengthM;
           runs.splice(i, 1);
@@ -288,6 +312,13 @@ function splitSegmentByStructure(
       curveMode: subGeom.mode,
       gradeMode: 'constant',
       geometry: subGeom,
+      ...(seg.designSpeedKmh !== undefined ? { designSpeedKmh: seg.designSpeedKmh } : {}),
+      ...(seg.oneWayReversed !== undefined ? { oneWayReversed: seg.oneWayReversed } : {}),
+      ...(seg.isExisting !== undefined ? { isExisting: seg.isExisting } : {}),
+      ...(seg.existingLaneSpec !== undefined ? { existingLaneSpec: seg.existingLaneSpec } : {}),
+      ...(seg.existingStructureType !== undefined
+        ? { existingStructureType: seg.existingStructureType }
+        : {}),
     });
 
     if (r < runs.length - 1) {

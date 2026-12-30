@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { GEOLOGY_PARAMS, STRUCTURE_PARAMS, VIEW3D_PARAMS } from '../config/parameters';
+import { GEOLOGY_PARAMS, LANE_SPECS, STRUCTURE_PARAMS, VIEW3D_PARAMS } from '../config/parameters';
 import type { StageEndpoints } from '../core/draftNetwork';
 import { SeededRNG } from '../core/prng';
 import { sampleTerrain } from '../core/terrain';
@@ -19,7 +19,7 @@ export function worldToScene(
   return new THREE.Vector3(x - terrain.widthM / 2, elevationM, y - terrain.heightM / 2);
 }
 
-const SPATIAL_CELL_M = 45;
+const SPATIAL_CELL_M = 60;
 
 function buildFootprintGrid(footprints: RoadFootprint[]): Map<string, RoadFootprint[]> {
   const grid = new Map<string, RoadFootprint[]>();
@@ -76,7 +76,11 @@ function terrainVertexColor(
   geology: TerrainGrid['geology'][number],
   showGeologyColor: boolean,
   cutDepthM: number,
+  isSea = false,
 ): THREE.Color {
+  if (isSea) {
+    return new THREE.Color('#2b7cb3');
+  }
   if (showGeologyColor) {
     return new THREE.Color(GEOLOGY_PARAMS[geology].color);
   }
@@ -127,7 +131,10 @@ export function buildTerrainMesh(
   footprints: RoadFootprint[],
   tunnelPortals: TunnelPortalOpening[] = [],
 ): THREE.Mesh {
-  const sub = VIEW3D_PARAMS.terrainSubdivision;
+  const cellCount = terrain.cols * terrain.rows;
+  // 広域25mマップでも頂点数が過大にならないよう細分化倍率を自動調整
+  const sub =
+    cellCount > 38000 ? 1 : cellCount > 15000 ? 2 : VIEW3D_PARAMS.terrainSubdivision;
   const segX = (terrain.cols - 1) * sub;
   const segY = (terrain.rows - 1) * sub;
   const subCols = segX + 1;
@@ -182,9 +189,11 @@ export function buildTerrainMesh(
       const idx = r * subCols + c;
 
       const sample = sampleTerrain(terrain, wx, wy);
-      let elev = sample.elevationM;
+      const isSeaVertex = Boolean(sample.isSea);
+      let elev = isSeaVertex ? -0.1 : sample.elevationM;
       let cutDepth = 0;
 
+      if (!isSeaVertex) {
       // 切土・橋梁掘削チェック（路面帯・切土法面帯）
       const cx = Math.floor(wx / SPATIAL_CELL_M);
       const cy = Math.floor(wy / SPATIAL_CELL_M);
@@ -276,6 +285,7 @@ export function buildTerrainMesh(
       if (strictRoadCapY < elev && !isInsidePortalCrown(wx, wy)) {
         elev = strictRoadCapY;
       }
+      }
 
       pos.setY(idx, elev);
 
@@ -287,6 +297,7 @@ export function buildTerrainMesh(
         sample.geology,
         showGeologyColor,
         cutDepth,
+        isSeaVertex,
       );
       colors[idx * 3] = col.r;
       colors[idx * 3 + 1] = col.g;
@@ -362,8 +373,8 @@ export function buildTerrainMesh(
       return !(hasNeg && hasPos);
     };
 
-    // 地形スキップ範囲をコンクリート面壁の厚み (-2.75m〜+5.25m) の内側に閉じ込め、
-    // かつ開口部を横切るすべての斜面三角形を確実に除外する
+    // 地形スキップ範囲をコンクリート面壁の厚み (-2.75m〜+5.25m) の十分内側に閉じ込め、
+    // 手前側に奈落の穴が開くのを防ぎつつ開口部を塞ぐ斜面三角形を除外する
     const triangleIntersectsPortalOpening = (
       ax: number,
       az: number,
@@ -373,7 +384,7 @@ export function buildTerrainMesh(
       cz: number,
       p: TunnelPortalOpening,
     ): boolean => {
-      const minAlong = -2.6;
+      const minAlong = -1.8;
       const maxAlong = 3.2;
       const maxAcross = p.halfWidthM + 1.4;
 
@@ -384,7 +395,7 @@ export function buildTerrainMesh(
       const cAl = (cx - p.x) * p.inDirX + (cz - p.y) * p.inDirY;
       const cAc = -(cx - p.x) * p.inDirY + (cz - p.y) * p.inDirX;
 
-      // 高速 AABB リジェクト
+      // 3頂点すべてが面壁より手前側にある三角形は絶対に削除しない
       if (Math.max(aAl, bAl, cAl) < minAlong || Math.min(aAl, bAl, cAl) > maxAlong) return false;
       if (Math.max(aAc, bAc, cAc) < -maxAcross || Math.min(aAc, bAc, cAc) > maxAcross) return false;
 
@@ -447,24 +458,94 @@ export function buildTerrainMesh(
   });
 
   const mesh = new THREE.Mesh(flatGeom, mat);
-  mesh.receiveShadow = true;
   mesh.name = 'terrain';
   return mesh;
 }
 
 /**
- * 地形の縁を閉じる簡易ベーススカート（浮遊感防止）
+ * 地形4辺外周の実際標高と底面を結ぶ閉じたベーススカート（隙間・浮遊感防止）
  */
 export function buildTerrainBase(terrain: TerrainGrid): THREE.Mesh {
-  const baseElev = terrain.minElevationM - 60;
-  const geom = new THREE.BoxGeometry(terrain.widthM, 40, terrain.heightM);
+  const bottomY = terrain.minElevationM - 60;
+  const halfW = terrain.widthM / 2;
+  const halfH = terrain.heightM / 2;
+  const positions: number[] = [];
+
+  const pushQuad = (a: THREE.Vector3, b: THREE.Vector3, c: THREE.Vector3, d: THREE.Vector3) => {
+    positions.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
+    positions.push(b.x, b.y, b.z, d.x, d.y, d.z, c.x, c.y, c.z);
+  };
+
+  // 北端 (ry = 0)
+  for (let cx = 0; cx < terrain.cols - 1; cx++) {
+    const x0 = cx * terrain.cellSizeM;
+    const x1 = Math.min(terrain.widthM, (cx + 1) * terrain.cellSizeM);
+    const e0 = terrain.elevation[cx];
+    const e1 = terrain.elevation[cx + 1];
+    pushQuad(
+      new THREE.Vector3(x0 - halfW, e0, -halfH),
+      new THREE.Vector3(x1 - halfW, e1, -halfH),
+      new THREE.Vector3(x0 - halfW, bottomY, -halfH),
+      new THREE.Vector3(x1 - halfW, bottomY, -halfH),
+    );
+  }
+  // 南端 (ry = rows - 1)
+  const southOff = (terrain.rows - 1) * terrain.cols;
+  for (let cx = 0; cx < terrain.cols - 1; cx++) {
+    const x0 = cx * terrain.cellSizeM;
+    const x1 = Math.min(terrain.widthM, (cx + 1) * terrain.cellSizeM);
+    const e0 = terrain.elevation[southOff + cx];
+    const e1 = terrain.elevation[southOff + cx + 1];
+    pushQuad(
+      new THREE.Vector3(x1 - halfW, e1, halfH),
+      new THREE.Vector3(x0 - halfW, e0, halfH),
+      new THREE.Vector3(x1 - halfW, bottomY, halfH),
+      new THREE.Vector3(x0 - halfW, bottomY, halfH),
+    );
+  }
+  // 西端 (cx = 0)
+  for (let ry = 0; ry < terrain.rows - 1; ry++) {
+    const y0 = ry * terrain.cellSizeM;
+    const y1 = Math.min(terrain.heightM, (ry + 1) * terrain.cellSizeM);
+    const e0 = terrain.elevation[ry * terrain.cols];
+    const e1 = terrain.elevation[(ry + 1) * terrain.cols];
+    pushQuad(
+      new THREE.Vector3(-halfW, e1, y1 - halfH),
+      new THREE.Vector3(-halfW, e0, y0 - halfH),
+      new THREE.Vector3(-halfW, bottomY, y1 - halfH),
+      new THREE.Vector3(-halfW, bottomY, y0 - halfH),
+    );
+  }
+  // 東端 (cx = cols - 1)
+  for (let ry = 0; ry < terrain.rows - 1; ry++) {
+    const y0 = ry * terrain.cellSizeM;
+    const y1 = Math.min(terrain.heightM, (ry + 1) * terrain.cellSizeM);
+    const e0 = terrain.elevation[ry * terrain.cols + (terrain.cols - 1)];
+    const e1 = terrain.elevation[(ry + 1) * terrain.cols + (terrain.cols - 1)];
+    pushQuad(
+      new THREE.Vector3(halfW, e0, y0 - halfH),
+      new THREE.Vector3(halfW, e1, y1 - halfH),
+      new THREE.Vector3(halfW, bottomY, y0 - halfH),
+      new THREE.Vector3(halfW, bottomY, y1 - halfH),
+    );
+  }
+  // 底面キャップ
+  pushQuad(
+    new THREE.Vector3(-halfW, bottomY, halfH),
+    new THREE.Vector3(halfW, bottomY, halfH),
+    new THREE.Vector3(-halfW, bottomY, -halfH),
+    new THREE.Vector3(halfW, bottomY, -halfH),
+  );
+
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geom.computeVertexNormals();
   const mat = new THREE.MeshStandardMaterial({
     color: '#475569',
     roughness: 0.95,
+    side: THREE.DoubleSide,
   });
-  const mesh = new THREE.Mesh(geom, mat);
-  mesh.position.set(0, baseElev - 20, 0);
-  return mesh;
+  return new THREE.Mesh(geom, mat);
 }
 
 /**
@@ -478,6 +559,26 @@ export function buildTreesGroup(
   const group = new THREE.Group();
   const rng = new SeededRNG(`${terrain.seed}-trees-v1`);
   const fpGrid = buildFootprintGrid(footprints);
+  const tunnelGrid = buildFootprintGrid(footprints.filter((f) => f.structureType === 'tunnel'));
+
+  const isOnRaisedTunnel = (wx: number, wy: number): boolean => {
+    const cx = Math.floor(wx / SPATIAL_CELL_M);
+    const cy = Math.floor(wy / SPATIAL_CELL_M);
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const list = tunnelGrid.get(`${cx + dx},${cy + dy}`);
+        if (!list) continue;
+        for (let i = 0; i < list.length; i++) {
+          const fp = list[i];
+          const lim = fp.halfWidthM + 10.0;
+          const ddx = wx - fp.x;
+          const ddy = wy - fp.y;
+          if (ddx * ddx + ddy * ddy < lim * lim) return true;
+        }
+      }
+    }
+    return false;
+  };
 
   const placements: Array<{ x: number; y: number; z: number; scale: number; rotY: number }> = [];
   const attempts = VIEW3D_PARAMS.maxTreeCount * 5;
@@ -486,6 +587,7 @@ export function buildTreesGroup(
     const wx = 35 + rng.next() * (terrain.widthM - 70);
     const wy = 35 + rng.next() * (terrain.heightM - 70);
     const sample = sampleTerrain(terrain, wx, wy);
+    if (sample.isSea) continue;
     if (sample.slopeDeg > VIEW3D_PARAMS.treeMaxSlopeDeg) continue;
     if (sample.geology === 'fracture_zone') continue;
 
@@ -493,8 +595,9 @@ export function buildTreesGroup(
     if (Math.hypot(wx - endpoints.start.x, wy - endpoints.start.y) < 75) continue;
     if (Math.hypot(wx - endpoints.end.x, wy - endpoints.end.y) < 75) continue;
 
-    // 道路・法面・アプローチ沿線を完全除外
+    // 道路・法面・アプローチ沿線およびトンネル土被り持ち上げ帯を除外
     if (isNearAnyRoad(wx, wy, fpGrid, VIEW3D_PARAMS.objectRoadMarginM)) continue;
+    if (isOnRaisedTunnel(wx, wy)) continue;
 
     const p = worldToScene(terrain, wx, wy, sample.elevationM);
     placements.push({
@@ -562,21 +665,46 @@ export function buildTownLandmarks(
   const group = new THREE.Group();
   const fpGrid = buildFootprintGrid(footprints);
 
+  const approachHalfW = LANE_SPECS[endpoints.approachLaneSpec].widthM * 0.5;
+  const beaconOffset = approachHalfW + 10;
+
   const towns = [
-    { node: endpoints.start, color: '#059669', roofColor: '#dc2626', seed: 'town-A' },
-    { node: endpoints.end, color: '#dc2626', roofColor: '#2563eb', seed: 'town-B' },
+    {
+      node: endpoints.start,
+      from: endpoints.startApproachFrom,
+      to: endpoints.start,
+      color: '#059669',
+      roofColor: '#dc2626',
+      seed: 'town-A',
+    },
+    {
+      node: endpoints.end,
+      from: endpoints.end,
+      to: endpoints.endApproachTo,
+      color: '#dc2626',
+      roofColor: '#2563eb',
+      seed: 'town-B',
+    },
   ];
 
   for (const town of towns) {
     const rng = new SeededRNG(`${terrain.seed}-${town.seed}`);
-    const centerElev = sampleTerrain(terrain, town.node.x, town.node.y).elevationM;
-    const center = worldToScene(terrain, town.node.x, town.node.y, centerElev);
+    const adx = town.to.x - town.from.x;
+    const ady = town.to.y - town.from.y;
+    const alen = Math.hypot(adx, ady) || 1;
+    const leftX = ady / alen;
+    const leftY = -adx / alen;
+    // 車道中央を避け、アプローチ路肩の外側に目印ビーコンを配置
+    const bx = Math.max(20, Math.min(terrain.widthM - 20, town.node.x + leftX * beaconOffset));
+    const by = Math.max(20, Math.min(terrain.heightM - 20, town.node.y + leftY * beaconOffset));
+    const beaconElev = sampleTerrain(terrain, bx, by).elevationM;
+    const beaconPos = worldToScene(terrain, bx, by, beaconElev);
 
     // 目印ビーコン（A / B 位置が上空から一目で分かる）
     const poleGeo = new THREE.CylinderGeometry(0.6, 0.6, 26, 6);
     const poleMat = new THREE.MeshStandardMaterial({ color: '#e2e8f0', roughness: 0.6 });
     const pole = new THREE.Mesh(poleGeo, poleMat);
-    pole.position.set(center.x, center.y + 13, center.z);
+    pole.position.set(beaconPos.x, beaconPos.y + 13, beaconPos.z);
     group.add(pole);
 
     const orbGeo = new THREE.OctahedronGeometry(4.2, 0);
@@ -587,7 +715,7 @@ export function buildTownLandmarks(
       flatShading: true,
     });
     const orb = new THREE.Mesh(orbGeo, orbMat);
-    orb.position.set(center.x, center.y + 28, center.z);
+    orb.position.set(beaconPos.x, beaconPos.y + 28, beaconPos.z);
     group.add(orb);
 
     // 周囲の小さな家（道路・法面から十分離れた安全な地点にのみ配置）
@@ -602,7 +730,9 @@ export function buildTownLandmarks(
       // 道路・法面の周囲には家を生成しない
       if (isNearAnyRoad(hx, hy, fpGrid, VIEW3D_PARAMS.objectRoadMarginM)) continue;
 
-      const he = sampleTerrain(terrain, hx, hy).elevationM;
+      const heSample = sampleTerrain(terrain, hx, hy);
+      if (heSample.isSea) continue;
+      const he = heSample.elevationM;
       const hp = worldToScene(terrain, hx, hy, he);
 
       const bw = 7 + rng.next() * 4.5;

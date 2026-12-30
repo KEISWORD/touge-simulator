@@ -147,10 +147,13 @@ describe('One-way bypasses, grade-separated crossings, 3-phase upgrades, and 3D 
     expect(resBoth.evaluation.capacityVehPerHour).toBeGreaterThanOrEqual(3800);
   });
 
-  it('supports 3 phases on all 6 presets, incremental existing-road costs, and phase-3 expressway endpoints', () => {
+  it('supports 2-3 phases on all 13 presets, incremental existing-road costs, and phase-3 expressway endpoints', () => {
     for (const st of PRESET_STAGES) {
-      expect(st.phases?.length).toBe(3);
-      expect(st.phases![2].expresswayEndpoints).toBeDefined();
+      expect(st.phases?.length).toBeGreaterThanOrEqual(2);
+      expect(st.phases?.length).toBeLessThanOrEqual(3);
+      if (st.phases?.length === 3) {
+        expect(st.phases[2].expresswayEndpoints).toBeDefined();
+      }
     }
 
     const stage = PRESET_STAGES[0];
@@ -492,5 +495,88 @@ describe('One-way bypasses, grade-separated crossings, 3-phase upgrades, and 3D 
     expect(Math.abs(j.slopeY)).toBeLessThan(0.01);
     // 中心から東へ +10m の傾斜平面標高が中心より +0.6m 高いこと
     expect(evalJunctionPlaneElev(j, j.x + 10, j.y) - j.designElev).toBeCloseTo(0.6, 2);
+  });
+
+  it('起点（高速A）から2本の一方通行高速チェーンが接線分岐する場合、expressway_ramp として検出される', () => {
+    const stage = PRESET_STAGES[0];
+    const terrain = generateTerrain(stage.seed, stage.widthM, stage.heightM, stage.cellSizeM, stage.terrainProfile, stage.demKey);
+    const ep = getStageEndpoints(stage, 2);
+    expect(ep.expressway).toBeDefined();
+    const expS = ep.expressway!.start;
+    const expT = ep.expressway!.startTangent;
+    const leftX = expT.y;
+    const leftY = -expT.x;
+    const targetUp = { x: expS.x + expT.x * 260 + leftX * 35, y: expS.y + expT.y * 260 + leftY * 35 };
+    const targetDown = { x: expS.x + expT.x * 260 - leftX * 35, y: expS.y + expT.y * 260 - leftY * 35 };
+
+    const upChain: RoadChain = {
+      id: 'exp-up',
+      nodes: [
+        { ...expS, id: 'u0' },
+        { id: 'u1', label: 'U1', x: targetUp.x, y: targetUp.y, radiusM: 200, elevationOffsetM: 0 },
+      ],
+      segments: [
+        {
+          segmentIndex: 0,
+          laneSpec: 'exp_oneway_two_lane',
+          structureType: 'earthwork',
+          geometry: proposeRoadSegment(expS, expT, targetUp, false),
+        },
+      ],
+    };
+    const downChain: RoadChain = {
+      id: 'exp-down',
+      nodes: [
+        { ...expS, id: 'd0' },
+        { id: 'd1', label: 'D1', x: targetDown.x, y: targetDown.y, radiusM: 200, elevationOffsetM: 0 },
+      ],
+      segments: [
+        {
+          segmentIndex: 0,
+          laneSpec: 'exp_oneway_two_lane',
+          structureType: 'earthwork',
+          oneWayReversed: true,
+          geometry: proposeRoadSegment(expS, expT, targetDown, false),
+        },
+      ],
+    };
+
+    const jcts = detectJunctions3D([upChain, downChain], terrain, undefined, ep);
+    expect(jcts.some((j) => j.junctionType === 'expressway_ramp' && j.arms.length === 3)).toBe(true);
+  });
+
+  it('一般道で双方向1本＋互いに逆向きの一方通行2本が交わるとき、信号・横断歩道なしの分岐扱いになる', () => {
+    const terrain = generateTerrain('gen-split-test', 1200, 1000, 25);
+    terrain.elevation.fill(200);
+    terrain.slopeDeg.fill(0);
+
+    const twoWay = makeStraightChain('gen-2w', 200, 500, 600, 500, {
+      laneSpec: 'two_lane',
+      structureType: 'earthwork',
+    });
+    const outOneWay = makeStraightChain('gen-out', 600, 500, 950, 420, {
+      laneSpec: 'oneway_two_lane',
+      structureType: 'earthwork',
+      oneWayReversed: false,
+    });
+    const inOneWay = makeStraightChain('gen-in', 600, 500, 950, 580, {
+      laneSpec: 'oneway_two_lane',
+      structureType: 'earthwork',
+      oneWayReversed: true,
+    });
+
+    const splitJcts = detectJunctions3D([twoWay, outOneWay, inOneWay], terrain);
+    expect(splitJcts.length).toBe(1);
+    expect(splitJcts[0].junctionType).toBe('expressway_ramp');
+
+    // 同方向の一方通行2本（両方 out）は双方向⇔一方通行の分離ではないため、分岐扱いしない
+    const sameDirOneWay = makeStraightChain('gen-out2', 600, 500, 950, 580, {
+      laneSpec: 'oneway_two_lane',
+      structureType: 'earthwork',
+      oneWayReversed: false,
+    });
+    const sameDirJcts = detectJunctions3D([twoWay, outOneWay, sameDirOneWay], terrain);
+    expect(sameDirJcts.length).toBe(1);
+    expect(sameDirJcts[0].junctionType).toBe('signalized');
   });
 });

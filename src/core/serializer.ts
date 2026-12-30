@@ -230,6 +230,7 @@ export interface WorkspaceAutosaveData {
   version: 1;
   mode: 'preset' | 'random';
   selectedPresetId: string;
+  phaseIndex?: number;
   randomSeed: string;
   difficulty: SaveDifficulty;
   chains: RoadChain[];
@@ -273,6 +274,9 @@ function parseSingleNode(raw: unknown): IPNode | null {
   if (n.fixed !== undefined) {
     node.fixed = Boolean(n.fixed);
   }
+  if (typeof n.tangentAngleRad === 'number' && Number.isFinite(n.tangentAngleRad)) {
+    node.tangentAngleRad = n.tangentAngleRad;
+  }
   return node;
 }
 
@@ -306,6 +310,18 @@ function parseSingleSegment(raw: unknown, idx: number): SegmentConfig | null {
   }
   if (typeof s.designSpeedKmh === 'number' && Number.isFinite(s.designSpeedKmh) && s.designSpeedKmh > 0) {
     seg.designSpeedKmh = s.designSpeedKmh;
+  }
+  if (typeof s.oneWayReversed === 'boolean') {
+    seg.oneWayReversed = s.oneWayReversed;
+  }
+  if (typeof s.isExisting === 'boolean') {
+    seg.isExisting = s.isExisting;
+  }
+  if (typeof s.existingLaneSpec === 'string' && VALID_LANES.has(s.existingLaneSpec)) {
+    seg.existingLaneSpec = s.existingLaneSpec as LaneSpecId;
+  }
+  if (typeof s.existingStructureType === 'string' && VALID_STRUCTURES.has(s.existingStructureType)) {
+    seg.existingStructureType = s.existingStructureType as StructureType;
   }
   return seg;
 }
@@ -368,6 +384,10 @@ export function deserializeWorkspaceAutosave(jsonText: string): WorkspaceAutosav
     version: 1,
     mode: obj.mode,
     selectedPresetId: obj.selectedPresetId,
+    phaseIndex:
+      typeof obj.phaseIndex === 'number' && Number.isInteger(obj.phaseIndex) && obj.phaseIndex >= 0
+        ? obj.phaseIndex
+        : 0,
     randomSeed: obj.randomSeed,
     difficulty: obj.difficulty as SaveDifficulty,
     chains,

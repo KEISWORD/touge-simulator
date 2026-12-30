@@ -18,7 +18,7 @@ import type {
   Violation,
 } from './types';
 
-function computeVehicleSpeedKmh(
+export function computeVehicleSpeedKmh(
   vehicleType: VehicleType,
   laneSpecId: LaneSpecId,
   radiusM: number,
@@ -171,6 +171,19 @@ export function evaluateDesign(
       alignment.samples.find((s) => s.segmentIndex === b.segmentIndex) ?? null;
 
     if (b.structureType === 'earthwork') {
+      if (b.hasSeaSample) {
+        earthworkHeightPass = false;
+        violations.push({
+          id: `sea-earth-${b.segmentIndex}`,
+          kind: 'sea_earthwork_forbidden',
+          severity: 'error',
+          segmentIndex: b.segmentIndex,
+          stationM: firstSample?.stationM ?? null,
+          x: firstSample?.x ?? null,
+          y: firstSample?.y ?? null,
+          message: `区間${b.segmentIndex + 1}: 海上は土工で建設できません（橋梁または海底トンネルに変更してください）`,
+        });
+      }
       if (b.maxFillClearanceM > STRUCTURE_PARAMS.maxEarthworkFillM) {
         earthworkHeightPass = false;
         violations.push({
@@ -235,6 +248,22 @@ export function evaluateDesign(
       });
     }
     if (
+      b.structureType === 'tunnel' &&
+      b.hasSeaSample &&
+      b.maxFillClearanceM > -5.0
+    ) {
+      earthworkHeightPass = false;
+      violations.push({
+        id: `sea-tunnel-cover-${b.segmentIndex}`,
+        kind: 'sea_tunnel_cover_shortage',
+        severity: 'error',
+        segmentIndex: b.segmentIndex,
+        stationM: firstSample?.stationM ?? null,
+        x: firstSample?.x ?? null,
+        y: firstSample?.y ?? null,
+        message: `区間${b.segmentIndex + 1}: 海底トンネルの深さが不足しています（海面下5m以上の深さが必要）`,
+      });
+    } else if (
       b.structureType === 'tunnel' &&
       b.maxFillClearanceM > STRUCTURE_PARAMS.tunnelAboveGroundWarnM
     ) {
@@ -448,12 +477,26 @@ export function evaluateDesign(
     representativeTravelTimeMin,
   );
   const benefitCostRatio = totalCostM > 0 ? totalBenefitM / totalCostM : 0;
+  const bcPass = benefitCostRatio >= 1.0 - 1e-6;
+  if (!bcPass) {
+    violations.push({
+      id: 'bc-below-one',
+      kind: 'bc_below_one',
+      severity: 'error',
+      segmentIndex: null,
+      stationM: null,
+      x: null,
+      y: null,
+      message: `費用便益比が不足しています（B/C ${benefitCostRatio.toFixed(2)} / 1.00以上必要）`,
+    });
+  }
 
   const allRequirementsMet =
     requiredVehiclesPass &&
     capacityPass &&
     travelTimePass &&
     budgetPass &&
+    bcPass &&
     noInterferencePass &&
     earthworkHeightPass;
 
@@ -478,6 +521,7 @@ export function evaluateDesign(
     travelTimePass,
     budgetLimitM,
     budgetPass,
+    bcPass,
     noInterferencePass,
     earthworkHeightPass,
     allRequirementsMet,

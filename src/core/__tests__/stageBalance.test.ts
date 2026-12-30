@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { proposeRoadSegment } from '../clothoid';
 import { checkDraftPlacementConstraints } from '../draftConstraints';
-import { computeChainAlignment } from '../draftNetwork';
+import { computeChainAlignment, getStageEndpoints } from '../draftNetwork';
 import { evaluateDesign } from '../evaluation';
+import { evaluateRoadNetwork } from '../networkEvaluation';
 import { redesignConstantGrade } from '../gradeRedesign';
 import { generateTerrain, sampleTerrain } from '../terrain';
 import type { LaneSpecId, RoadChain, StageDefinition } from '../types';
-import { generateRandomStage, type DifficultyLevel } from '../../stages/generator';
 import { PRESET_STAGES } from '../../stages/presets';
 
 function pickLaneSpecForStage(stage: StageDefinition): LaneSpecId {
@@ -49,7 +49,7 @@ function buildAutoConstantGradeChain(stage: StageDefinition) {
   return { terrain, chain: redesigned, alignment, evaluation };
 }
 
-describe('実在峠プリセット6面の詰み防止・B/Cバランス検証', () => {
+describe('実在峠プリセット13面の詰み防止・B/Cバランス検証', () => {
   for (const stage of PRESET_STAGES) {
     it(`${stage.name}: 一定勾配再設計（橋・トンネル可）で要件達成し妥当なB/Cになる`, () => {
       const { terrain, evaluation } = buildAutoConstantGradeChain(stage);
@@ -59,32 +59,142 @@ describe('実在峠プリセット6面の詰み防止・B/Cバランス検証', 
         `${stage.name} 未達理由: ${evaluation.violations
           .filter((v) => v.severity === 'error')
           .map((v) => v.message)
-          .join(' / ')}`,
+          .join(' / ')} (cost=${evaluation.totalCostM.toFixed(0)}, init=${evaluation.totalConstructionCostM.toFixed(0)}, bc=${evaluation.benefitCostRatio.toFixed(2)}, time=${evaluation.representativeTravelTimeMin.toFixed(2)})`,
       ).toBe(true);
       expect(evaluation.benefitCostRatio).toBeGreaterThanOrEqual(1.0);
       expect(evaluation.rank).not.toBe('FAIL');
+      if (stage.budgetLimitM !== undefined) {
+        const usage = evaluation.totalConstructionCostM / stage.budgetLimitM;
+        expect(
+          usage,
+          `${stage.name} 予算使用率 ${(usage * 100).toFixed(1)}% が低すぎます`,
+        ).toBeGreaterThanOrEqual(0.55);
+      }
     });
   }
 });
 
-describe('ランダム峠生成（初級・中級・上級）の再現性とクリア可能性', () => {
-  const difficulties: DifficultyLevel[] = ['easy', 'normal', 'hard'];
-  for (const diff of difficulties) {
-    it(`ランダム(${diff}): 同一シードで再現でき、標準設計でクリアできる`, () => {
-      const s1 = generateRandomStage('balance-seed-2026', diff);
-      const s2 = generateRandomStage('balance-seed-2026', diff);
-      expect(s1).toEqual(s2);
+describe('アプローチ道路の陸地性・networkEvaluation海上ルール・B/C必須化', () => {
+  it('全13峠の一般道・高速道路アプローチ端点がすべて陸地上にある', () => {
+    for (const stage of PRESET_STAGES) {
+      const terrain = generateTerrain(
+        stage.seed,
+        stage.widthM,
+        stage.heightM,
+        stage.cellSizeM,
+        stage.terrainProfile,
+        stage.demKey,
+      );
+      const ep = getStageEndpoints(stage, Math.max(0, (stage.phases?.length ?? 1) - 1));
+      const checks = [
+        ep.start,
+        ep.end,
+        ep.startApproachFrom,
+        ep.endApproachTo,
+        ...(ep.expressway
+          ? [
+              ep.expressway.start,
+              ep.expressway.end,
+              ep.expressway.startApproachFrom,
+              ep.expressway.endApproachTo,
+            ]
+          : []),
+      ];
+      for (const pt of checks) {
+        expect(Boolean(sampleTerrain(terrain, pt.x, pt.y).isSea), `${stage.id} (${pt.x},${pt.y})`).toBe(false);
+      }
+    }
+  });
 
-      const { evaluation } = buildAutoConstantGradeChain(s1);
-      expect(
-        evaluation.allRequirementsMet,
-        `random(${diff}) 未達理由: ${evaluation.violations
-          .filter((v) => v.severity === 'error')
-          .map((v) => v.message)
-          .join(' / ')}`,
-      ).toBe(true);
-    });
-  }
+  it('networkEvaluation で海上土工・浅い海底トンネル・B/C < 1.0 がエラーになる', () => {
+    const oy = PRESET_STAGES.find((s) => s.id === 'stage-11-oyashirazu')!;
+    const terrain = generateTerrain(oy.seed, oy.widthM, oy.heightM, oy.cellSizeM, oy.terrainProfile, oy.demKey);
+    const ep = getStageEndpoints(oy, 0);
+    // 海上を経由するチェーン
+    const seaChain: RoadChain = {
+      id: 'oy-sea-check',
+      nodes: [
+        { ...ep.start, id: 's' },
+        { id: 'm1', label: 'M1', x: 2000, y: 700, radiusM: 120, elevationOffsetM: 0 },
+        { ...ep.end, id: 'e' },
+      ],
+      segments: [
+        { segmentIndex: 0, laneSpec: 'two_lane', structureType: 'earthwork' },
+        { segmentIndex: 1, laneSpec: 'two_lane', structureType: 'earthwork' },
+      ],
+    };
+    const resEarth = evaluateRoadNetwork([seaChain], oy, terrain, 0);
+    expect(resEarth.evaluation.violations.some((v) => v.kind === 'sea_earthwork_forbidden')).toBe(true);
+
+    const shallowTunnelChain: RoadChain = {
+      ...seaChain,
+      segments: [
+        { segmentIndex: 0, laneSpec: 'two_lane', structureType: 'tunnel' },
+        { segmentIndex: 1, laneSpec: 'two_lane', structureType: 'tunnel' },
+      ],
+    };
+    const resShallow = evaluateRoadNetwork([shallowTunnelChain], oy, terrain, 0);
+    expect(resShallow.evaluation.violations.some((v) => v.kind === 'sea_tunnel_cover_shortage')).toBe(true);
+
+    // 過大コストの赤字ステージで B/C < 1.0 が FAIL になる
+    const deficitStage: StageDefinition = {
+      ...PRESET_STAGES[0],
+      annualTrafficThousand: 10,
+      detourTimeMin: 6.0,
+      budgetLimitM: 999999,
+    };
+    const { evaluation: defEval } = buildAutoConstantGradeChain(deficitStage);
+    expect(defEval.benefitCostRatio).toBeLessThan(1.0);
+    expect(defEval.bcPass).toBe(false);
+    expect(defEval.allRequirementsMet).toBe(false);
+    expect(defEval.violations.some((v) => v.kind === 'bc_below_one')).toBe(true);
+  });
+});
+
+describe('海域データと海上建設ルール', () => {
+  it('さった峠・親不知に海域セルが含まれ、海上土工がエラーになる', () => {
+    const satta = PRESET_STAGES.find((s) => s.id === 'stage-4-satta')!;
+    const oyashirazu = PRESET_STAGES.find((s) => s.id === 'stage-11-oyashirazu')!;
+    for (const st of [satta, oyashirazu]) {
+      const terrain = generateTerrain(
+        st.seed,
+        st.widthM,
+        st.heightM,
+        st.cellSizeM,
+        st.terrainProfile,
+        st.demKey,
+      );
+      expect(terrain.isSea).toBeDefined();
+      const seaCount = Array.from(terrain.isSea!).reduce((a, b) => a + b, 0);
+      expect(seaCount).toBeGreaterThan(1000);
+    }
+
+    const oyTerrain = generateTerrain(
+      oyashirazu.seed,
+      oyashirazu.widthM,
+      oyashirazu.heightM,
+      oyashirazu.cellSizeM,
+      oyashirazu.terrainProfile,
+      oyashirazu.demKey,
+    );
+    // 日本海側（北西の海上セル）を通る仮設区間を土工で評価
+    const seaChain: RoadChain = {
+      id: 'sea-test',
+      nodes: [
+        { id: 'n0', label: 'A', x: 1000, y: 500, radiusM: 80, elevationOffsetM: 0, fixed: true },
+        { id: 'n1', label: 'B', x: 2500, y: 500, radiusM: 80, elevationOffsetM: 0, fixed: true },
+      ],
+      segments: [{ segmentIndex: 0, laneSpec: 'two_lane', structureType: 'earthwork' }],
+    };
+    const al = computeChainAlignment(seaChain, oyTerrain);
+    const evEarth = evaluateDesign(oyashirazu, al, seaChain.segments);
+    expect(evEarth.violations.some((v) => v.kind === 'sea_earthwork_forbidden')).toBe(true);
+
+    const evBridge = evaluateDesign(oyashirazu, al, [
+      { segmentIndex: 0, laneSpec: 'two_lane', structureType: 'bridge' },
+    ]);
+    expect(evBridge.violations.some((v) => v.kind === 'sea_earthwork_forbidden')).toBe(false);
+  });
 });
 
 describe('設計速度ガード（シティスカ風リアルタイム制約チェック）', () => {

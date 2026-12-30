@@ -31,6 +31,7 @@ interface InspectorPanelProps {
   onDeleteSelectedSegments: () => void;
   onUpdateNodeOffset: (chainId: string, nodeId: string, offsetM: number) => void;
   onResetNodeTangent: (chainId: string, nodeId: string) => void;
+  onStartBranchFromNode?: (chainId: string, nodeId: string) => void;
 }
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
@@ -46,6 +47,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onDeleteSelectedSegments,
   onUpdateNodeOffset,
   onResetNodeTangent,
+  onStartBranchFromNode,
 }) => {
   const speedSpec = DESIGN_SPEED_SPECS[defaultDesignSpeed];
   const currentLaneSpec = LANE_SPECS[defaultLaneSpec];
@@ -201,6 +203,22 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 接線を自動に戻す
               </button>
             )}
+            {onStartBranchFromNode &&
+              !selectedNode.fixed &&
+              nodeIdx > 0 &&
+              nodeIdx < selectedChain.nodes.length - 1 &&
+              selectedChain.segments[nodeIdx - 1]?.structureType !== 'tunnel' &&
+              selectedChain.segments[nodeIdx]?.structureType !== 'tunnel' &&
+              (LANE_SPECS[selectedChain.segments[nodeIdx - 1]?.laneSpec]?.isExpressway ||
+                LANE_SPECS[selectedChain.segments[nodeIdx]?.laneSpec]?.isExpressway) && (
+                <button
+                  type="button"
+                  className="btn-sub-sm"
+                  onClick={() => onStartBranchFromNode(selectedChain.id, selectedNode.id)}
+                >
+                  ここから分岐を引く
+                </button>
+              )}
           </label>
         </div>
       )}

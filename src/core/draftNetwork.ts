@@ -1,4 +1,4 @@
-import { ALIGNMENT_PARAMS } from '../config/parameters';
+import { ALIGNMENT_PARAMS, LANE_SPECS } from '../config/parameters';
 import {
   applyTerrainVerticalSmoothing,
   applyVerticalTransitionCurves,
@@ -60,11 +60,20 @@ export interface ChainAnchor {
 }
 
 function computeApproachTangent(dx: number, dy: number): { x: number; y: number } {
-  // 水平東向きを基準に、±20°以内の自然な既存道路角度に収める
-  const rawAng = Math.atan2(dy, Math.max(1, dx));
-  const maxAng = (20 * Math.PI) / 180;
-  const ang = Math.max(-maxAng, Math.min(maxAng, rawAng * 0.5));
-  return { x: Math.cos(ang), y: Math.sin(ang) };
+  const len = Math.hypot(dx, dy) || 1;
+  return { x: dx / len, y: dy / len };
+}
+
+function clampToMap(
+  x: number,
+  y: number,
+  widthM: number,
+  heightM: number,
+): { x: number; y: number } {
+  return {
+    x: Math.max(20, Math.min(widthM - 20, x)),
+    y: Math.max(20, Math.min(heightM - 20, y)),
+  };
 }
 
 export function getStageEndpoints(stage: StageDefinition, phaseIndex = 0): StageEndpoints {
@@ -79,17 +88,20 @@ export function getStageEndpoints(stage: StageDefinition, phaseIndex = 0): Stage
   );
   const endTangent = computeApproachTangent(end.x - prevToEnd.x, end.y - prevToEnd.y);
 
-  const distLeft = start.x / Math.max(0.2, startTangent.x);
-  const startApproachFrom = {
-    x: 0,
-    y: Math.max(20, Math.min(stage.heightM - 20, start.y - startTangent.y * distLeft)),
-  };
-
-  const distRight = (stage.widthM - end.x) / Math.max(0.2, endTangent.x);
-  const endApproachTo = {
-    x: stage.widthM,
-    y: Math.max(20, Math.min(stage.heightM - 20, end.y + endTangent.y * distRight)),
-  };
+  // 南北・斜め・海沿いステージでもマップを横断したり海上へ突き抜けない長さでアプローチを生成
+  const approachLen = Math.min(240, Math.max(120, Math.min(stage.widthM, stage.heightM) * 0.08));
+  const startApproachFrom = clampToMap(
+    start.x - startTangent.x * approachLen,
+    start.y - startTangent.y * approachLen,
+    stage.widthM,
+    stage.heightM,
+  );
+  const endApproachTo = clampToMap(
+    end.x + endTangent.x * approachLen,
+    end.y + endTangent.y * approachLen,
+    stage.widthM,
+    stage.heightM,
+  );
 
   const phase = stage.phases?.[phaseIndex];
   const approachLaneSpec: LaneSpecId =
@@ -100,21 +112,23 @@ export function getStageEndpoints(stage: StageDefinition, phaseIndex = 0): Stage
     const expS = phase.expresswayEndpoints.start;
     const expE = phase.expresswayEndpoints.end;
     const expTan = computeApproachTangent(expE.x - expS.x, expE.y - expS.y);
-    const dL = expS.x / Math.max(0.2, expTan.x);
-    const dR = (stage.widthM - expE.x) / Math.max(0.2, expTan.x);
     expressway = {
       start: { ...expS, fixed: true },
       end: { ...expE, fixed: true },
       startTangent: expTan,
-      startApproachFrom: {
-        x: 0,
-        y: Math.max(20, Math.min(stage.heightM - 20, expS.y - expTan.y * dL)),
-      },
+      startApproachFrom: clampToMap(
+        expS.x - expTan.x * approachLen,
+        expS.y - expTan.y * approachLen,
+        stage.widthM,
+        stage.heightM,
+      ),
       endTangent: expTan,
-      endApproachTo: {
-        x: stage.widthM,
-        y: Math.max(20, Math.min(stage.heightM - 20, expE.y + expTan.y * dR)),
-      },
+      endApproachTo: clampToMap(
+        expE.x + expTan.x * approachLen,
+        expE.y + expTan.y * approachLen,
+        stage.widthM,
+        stage.heightM,
+      ),
       approachLaneSpec: phase.expresswayEndpoints.approachLaneSpec,
     };
   }
@@ -212,7 +226,7 @@ export function reverseChain(chain: RoadChain): RoadChain {
   const reversedSegments = [...chain.segments].reverse().map((s, idx) => ({
     ...s,
     segmentIndex: idx,
-    ...(s.oneWayReversed !== undefined ? { oneWayReversed: !s.oneWayReversed } : { oneWayReversed: true }),
+    ...(LANE_SPECS[s.laneSpec].isOneWay ? { oneWayReversed: !s.oneWayReversed } : {}),
     geometry: s.geometry ? reverseDraftGeometry(s.geometry) : undefined,
   }));
   return {
@@ -279,71 +293,7 @@ export function findSnapTarget(
     }
   };
 
-  // 既存チェーン端点（接線を引き継げるため優先）
-  for (const chain of chains) {
-    if (chain.nodes.length === 0) continue;
-    for (const ep of ['start', 'end'] as const) {
-      if (
-        excludeChainEndpoint &&
-        excludeChainEndpoint.chainId === chain.id &&
-        excludeChainEndpoint.endpoint === ep
-      ) {
-        continue;
-      }
-      const node = ep === 'start' ? chain.nodes[0] : chain.nodes[chain.nodes.length - 1];
-      const tan = getChainEndpointTangent(chain, ep);
-      const isA = Math.hypot(node.x - endpoints.start.x, node.y - endpoints.start.y) < 1;
-      const isB = Math.hypot(node.x - endpoints.end.x, node.y - endpoints.end.y) < 1;
-      const isExpA =
-        endpoints.expressway &&
-        Math.hypot(node.x - endpoints.expressway.start.x, node.y - endpoints.expressway.start.y) <
-          1;
-      const isExpB =
-        endpoints.expressway &&
-        Math.hypot(node.x - endpoints.expressway.end.x, node.y - endpoints.expressway.end.y) < 1;
-      tryCandidate(node.x, node.y, {
-        x: node.x,
-        y: node.y,
-        tangentX: tan?.x ?? null,
-        tangentY: tan?.y ?? null,
-        elevationOffsetM: node.elevationOffsetM,
-        chainId: chain.id,
-        endpoint: ep,
-        stageEndpoint: isA
-          ? 'start'
-          : isB
-            ? 'end'
-            : isExpA
-              ? 'exp_start'
-              : isExpB
-                ? 'exp_end'
-                : undefined,
-      });
-    }
-
-    // 区間境界への合流スナップ（敷設中のみ・トンネル内境界は合流禁止）
-    if (includeBranchNodes && chain.nodes.length >= 3) {
-      for (let i = 1; i < chain.nodes.length - 1; i++) {
-        const prevSeg = chain.segments[i - 1];
-        const nextSeg = chain.segments[i];
-        if (prevSeg?.structureType === 'tunnel' || nextSeg?.structureType === 'tunnel') {
-          continue;
-        }
-        const node = chain.nodes[i];
-        tryCandidate(node.x, node.y, {
-          x: node.x,
-          y: node.y,
-          tangentX: null,
-          tangentY: null,
-          elevationOffsetM: node.elevationOffsetM,
-          chainId: chain.id,
-          endpoint: 'branch',
-        });
-      }
-    }
-  }
-
-  // ステージ固定端点 A / B（既存アプローチ道路の接線を引き継ぐ）
+  // ステージ固定端点 A / B（既存アプローチ道路の接線を引き継いで2本目以降も常に接線分岐できるように先頭で評価）
   tryCandidate(endpoints.start.x, endpoints.start.y, {
     x: endpoints.start.x,
     y: endpoints.start.y,
@@ -375,6 +325,63 @@ export function findSnapTarget(
       tangentY: -endpoints.expressway.endTangent.y,
       stageEndpoint: 'exp_end',
     });
+  }
+
+  // 既存チェーン端点（ステージ固定端点は上記で先勝ちしているため別線分岐として接線継承）
+  for (const chain of chains) {
+    if (chain.nodes.length === 0) continue;
+    for (const ep of ['start', 'end'] as const) {
+      if (
+        excludeChainEndpoint &&
+        excludeChainEndpoint.chainId === chain.id &&
+        excludeChainEndpoint.endpoint === ep
+      ) {
+        continue;
+      }
+      const node = ep === 'start' ? chain.nodes[0] : chain.nodes[chain.nodes.length - 1];
+      const tan = getChainEndpointTangent(chain, ep);
+      const isA = Math.hypot(node.x - endpoints.start.x, node.y - endpoints.start.y) < 1;
+      const isB = Math.hypot(node.x - endpoints.end.x, node.y - endpoints.end.y) < 1;
+      const isExpA =
+        endpoints.expressway &&
+        Math.hypot(node.x - endpoints.expressway.start.x, node.y - endpoints.expressway.start.y) <
+          1;
+      const isExpB =
+        endpoints.expressway &&
+        Math.hypot(node.x - endpoints.expressway.end.x, node.y - endpoints.expressway.end.y) < 1;
+      if (isA || isB || isExpA || isExpB) continue;
+      tryCandidate(node.x, node.y, {
+        x: node.x,
+        y: node.y,
+        tangentX: tan?.x ?? null,
+        tangentY: tan?.y ?? null,
+        elevationOffsetM: node.elevationOffsetM,
+        chainId: chain.id,
+        endpoint: ep,
+      });
+    }
+
+    // 区間境界への合流スナップ（敷設中のみ・トンネル内境界は合流禁止・既存道路接線を引き継ぐ）
+    if (includeBranchNodes && chain.nodes.length >= 3) {
+      for (let i = 1; i < chain.nodes.length - 1; i++) {
+        const prevSeg = chain.segments[i - 1];
+        const nextSeg = chain.segments[i];
+        if (prevSeg?.structureType === 'tunnel' || nextSeg?.structureType === 'tunnel') {
+          continue;
+        }
+        const node = chain.nodes[i];
+        const tan = getNodeTangentInChain(chain, i);
+        tryCandidate(node.x, node.y, {
+          x: node.x,
+          y: node.y,
+          tangentX: tan?.x ?? null,
+          tangentY: tan?.y ?? null,
+          elevationOffsetM: node.elevationOffsetM,
+          chainId: chain.id,
+          endpoint: 'branch',
+        });
+      }
+    }
   }
 
   return bestAnchor;
@@ -505,6 +512,7 @@ export function computeChainAlignment(
         radiusM: p.radiusM,
         slopeDeg: ts.slopeDeg,
         geology: ts.geology,
+        isSea: ts.isSea ?? false,
         isInterfering: Boolean(seg?.geometry?.isSharpWarning),
       });
     }

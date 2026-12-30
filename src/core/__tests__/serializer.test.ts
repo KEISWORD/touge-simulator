@@ -113,6 +113,7 @@ describe('Design JSON serializer', () => {
       version: 1,
       mode: 'random',
       selectedPresetId: 'stage-2-valley',
+      phaseIndex: 0,
       randomSeed: 'test-seed-99',
       difficulty: 'hard',
       defaultLaneSpec: 'two_lane',

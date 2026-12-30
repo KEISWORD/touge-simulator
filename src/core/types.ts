@@ -69,6 +69,8 @@ export interface TerrainGrid {
   geology: GeologyType[];
   minElevationM: number;
   maxElevationM: number;
+  /** Row-major sea mask (1 = sea, 0 = land) */
+  isSea?: Uint8Array;
   /** Optional data attribution (e.g. GSI DEM tiles) */
   sourceAttribution?: string;
 }
@@ -77,6 +79,7 @@ export interface TerrainSample {
   elevationM: number;
   slopeDeg: number;
   geology: GeologyType;
+  isSea?: boolean;
 }
 
 export interface IPNode {
@@ -191,6 +194,8 @@ export interface AlignmentSample {
   slopeDeg: number;
   /** Geology at this point */
   geology: GeologyType;
+  /** True if over sea */
+  isSea?: boolean;
   /** True if inside a clamped/interfering tangent segment */
   isInterfering: boolean;
 }
@@ -205,6 +210,8 @@ export interface AlignmentResult {
 }
 
 export interface SegmentCostBreakdown {
+  /** Optional owning chain id for multi-chain evaluations */
+  chainId?: string;
   segmentIndex: number;
   fromLabel: string;
   toLabel: string;
@@ -234,6 +241,8 @@ export interface SegmentCostBreakdown {
   maxFillClearanceM: number;
   /** Max depth below ground (tunnel overburden / cut depth, m) */
   maxCutDepthM: number;
+  /** True if at least one sample lies over sea */
+  hasSeaSample?: boolean;
 }
 
 export type ViolationSeverity = 'error' | 'warning';
@@ -246,7 +255,10 @@ export type ViolationKind =
   | 'capacity_shortage'
   | 'travel_time_exceeded'
   | 'budget_exceeded'
+  | 'bc_below_one'
   | 'earthwork_height_exceeded'
+  | 'sea_earthwork_forbidden'
+  | 'sea_tunnel_cover_shortage'
   | 'road_crossing_conflict'
   | 'oneway_disconnected'
   | 'expressway_disconnected'
@@ -361,6 +373,7 @@ export interface EvaluationResult {
   travelTimePass: boolean;
   budgetLimitM?: number;
   budgetPass: boolean;
+  bcPass?: boolean;
   noInterferencePass: boolean;
   earthworkHeightPass: boolean;
   crossingsPass?: boolean;

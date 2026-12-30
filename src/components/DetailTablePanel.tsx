@@ -5,7 +5,7 @@ import type { SegmentCostBreakdown } from '../core/types';
 interface DetailTablePanelProps {
   breakdowns: SegmentCostBreakdown[];
   selectedSegmentIndex: number | null;
-  onSelectSegment: (segIdx: number) => void;
+  onSelectSegment: (segIdx: number, chainId?: string) => void;
 }
 
 export const DetailTablePanel: React.FC<DetailTablePanelProps> = ({
@@ -39,9 +39,9 @@ export const DetailTablePanel: React.FC<DetailTablePanelProps> = ({
           <tbody>
             {breakdowns.map((b) => (
               <tr
-                key={b.segmentIndex}
+                key={`${b.chainId ?? 'main'}-${b.segmentIndex}`}
                 className={selectedSegmentIndex === b.segmentIndex ? 'selected' : ''}
-                onClick={() => onSelectSegment(b.segmentIndex)}
+                onClick={() => onSelectSegment(b.segmentIndex, b.chainId)}
               >
                 <td>
                   {b.segmentIndex + 1}: {b.fromLabel}→{b.toLabel}

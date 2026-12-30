@@ -69,7 +69,9 @@ export const EvaluationHUD: React.FC<EvaluationHUDProps> = ({
 
       {!isConnected && (
         <div className="draft-notice">
-          A〜B 未接続（仮延長 {(draftLengthM / 1000).toFixed(2)}km / {draftCostM.toFixed(0)}百万円）
+          {evaluation.violations.some((v) => v.kind === 'expressway_disconnected')
+            ? `高速道路 未接続（仮延長 ${(draftLengthM / 1000).toFixed(2)}km / ${draftCostM.toFixed(0)}百万円）`
+            : `A〜B 未接続（仮延長 ${(draftLengthM / 1000).toFixed(2)}km / ${draftCostM.toFixed(0)}百万円）`}
         </div>
       )}
 

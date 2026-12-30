@@ -468,6 +468,7 @@ export function computeAlignment(ips: IPNode[], terrain: TerrainGrid): Alignment
       radiusM: pt.radiusM,
       slopeDeg: terrainSample.slopeDeg,
       geology: terrainSample.geology,
+      isSea: terrainSample.isSea ?? false,
       isInterfering: pt.isInterfering,
     });
   }

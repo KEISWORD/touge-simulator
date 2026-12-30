@@ -9,7 +9,30 @@ interface RealPassDemEntry {
   cols: number;
   rows: number;
   cellSizeM: number;
-  elevations: number[];
+  hasSea?: boolean;
+  elevations?: number[];
+  elevationsI16B64?: string;
+}
+
+const SEA_SENTINEL_I16 = -32768;
+
+function decodeInt16Base64(b64: string): Int16Array {
+  let bytes: Uint8Array;
+  if (typeof atob === 'function') {
+    const bin = atob(b64);
+    bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+  } else {
+    const nodeBuffer = (
+      globalThis as unknown as {
+        Buffer?: { from(s: string, enc: string): Uint8Array };
+      }
+    ).Buffer;
+    bytes = nodeBuffer ? Uint8Array.from(nodeBuffer.from(b64, 'base64')) : new Uint8Array(0);
+  }
+  return new Int16Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 2));
 }
 
 const REAL_PASSES_DEM = realPassesDemRaw as Record<string, RealPassDemEntry>;
@@ -100,23 +123,41 @@ export function generateTerrain(
   let minElevationM = Infinity;
   let maxElevationM = -Infinity;
   let sourceAttribution: string | undefined;
+  let isSea: Uint8Array | undefined;
 
   const demEntry = demKey ? REAL_PASSES_DEM[demKey] : undefined;
-  if (
-    demEntry &&
-    demEntry.cols === cols &&
-    demEntry.rows === rows &&
-    demEntry.elevations.length === cols * rows
-  ) {
-    // 実在峠：国土地理院 10m メッシュ標高タイル（DEM10B）の実標高をそのまま使用
-    sourceAttribution = GSI_DEM_ATTRIBUTION;
-    for (let i = 0; i < cols * rows; i++) {
-      const h = demEntry.elevations[i];
-      elevation[i] = h;
-      if (h < minElevationM) minElevationM = h;
-      if (h > maxElevationM) maxElevationM = h;
+  if (demEntry && demEntry.cols === cols && demEntry.rows === rows) {
+    if (demEntry.elevationsI16B64) {
+      const packed = decodeInt16Base64(demEntry.elevationsI16B64);
+      if (packed.length === cols * rows) {
+        sourceAttribution = GSI_DEM_ATTRIBUTION;
+        isSea = new Uint8Array(cols * rows);
+        for (let i = 0; i < cols * rows; i++) {
+          const raw = packed[i];
+          if (raw === SEA_SENTINEL_I16) {
+            elevation[i] = 0;
+            isSea[i] = 1;
+          } else {
+            elevation[i] = raw / 10;
+            isSea[i] = 0;
+          }
+          const h = elevation[i];
+          if (h < minElevationM) minElevationM = h;
+          if (h > maxElevationM) maxElevationM = h;
+        }
+      }
+    } else if (demEntry.elevations && demEntry.elevations.length === cols * rows) {
+      // 旧形式互換
+      sourceAttribution = GSI_DEM_ATTRIBUTION;
+      for (let i = 0; i < cols * rows; i++) {
+        const h = demEntry.elevations[i];
+        elevation[i] = h;
+        if (h < minElevationM) minElevationM = h;
+        if (h > maxElevationM) maxElevationM = h;
+      }
     }
-  } else {
+  }
+  if (!sourceAttribution) {
     for (let ry = 0; ry < rows; ry++) {
       const ny = ry / (rows - 1); // 0..1
       for (let rx = 0; rx < cols; rx++) {
@@ -235,6 +276,7 @@ export function generateTerrain(
     geology,
     minElevationM,
     maxElevationM,
+    ...(isSea ? { isSea } : {}),
     ...(sourceAttribution ? { sourceAttribution } : {}),
   };
 }
@@ -272,11 +314,14 @@ export function sampleTerrain(grid: TerrainGrid, x: number, y: number): TerrainS
 
   const nearestX = Math.min(grid.cols - 1, Math.round(gx));
   const nearestY = Math.min(grid.rows - 1, Math.round(gy));
-  const geology = grid.geology[nearestY * grid.cols + nearestX];
+  const nearestIdx = nearestY * grid.cols + nearestX;
+  const geology = grid.geology[nearestIdx];
+  const isSea = grid.isSea ? grid.isSea[nearestIdx] === 1 : false;
 
   return {
     elevationM: elev,
     slopeDeg: slope,
     geology,
+    isSea,
   };
 }

@@ -17,6 +17,7 @@ import {
   computeChainAlignment,
   deleteSegmentFromChains,
   findConnectedABChain,
+  getNodeTangentInChain,
   getPointOnSegmentAtFraction,
   getStageEndpoints,
   lockChainsAsExisting,
@@ -50,7 +51,6 @@ import type {
   StructureType,
   Violation,
 } from './core/types';
-import { generateRandomStage, type DifficultyLevel } from './stages/generator';
 import { PRESET_STAGES } from './stages/presets';
 import { MapCanvas2D } from './ui2d/MapCanvas2D';
 import { ProfileChart } from './ui2d/ProfileChart';
@@ -60,10 +60,8 @@ const AUTOSAVE_STORAGE_KEY = 'touge-engineer:autosave:v1';
 const TUTORIAL_DISMISSED_KEY = 'touge-engineer:tutorial-dismissed:v1';
 
 interface InitialWorkspaceState {
-  mode: 'preset' | 'random';
   selectedPresetId: string;
-  randomSeed: string;
-  difficulty: DifficultyLevel;
+  phaseIndex: number;
   stage: StageDefinition;
   chains: RoadChain[];
   defaultDesignSpeed: DesignSpeedId;
@@ -74,10 +72,8 @@ interface InitialWorkspaceState {
 
 function loadInitialWorkspace(): InitialWorkspaceState {
   const fallback: InitialWorkspaceState = {
-    mode: 'preset',
     selectedPresetId: PRESET_STAGES[0].id,
-    randomSeed: 'touge-random-2026',
-    difficulty: 'normal',
+    phaseIndex: 0,
     stage: PRESET_STAGES[0],
     chains: [],
     defaultDesignSpeed: '40',
@@ -92,29 +88,18 @@ function loadInitialWorkspace(): InitialWorkspaceState {
     const saved = deserializeWorkspaceAutosave(raw);
     if (!saved) return fallback;
 
-    let stage: StageDefinition;
-    let selectedPresetId = saved.selectedPresetId;
-    let chains = saved.chains;
-    if (saved.mode === 'preset') {
-      const exact = PRESET_STAGES.find((p) => p.id === saved.selectedPresetId);
-      if (exact) {
-        stage = exact;
-        selectedPresetId = exact.id;
-      } else {
-        // プリセット入れ替えで旧IDが存在しない場合は先頭ステージへ安全にフォールバック
-        stage = PRESET_STAGES[0];
-        selectedPresetId = PRESET_STAGES[0].id;
-        chains = [];
-      }
-    } else {
-      stage = generateRandomStage(saved.randomSeed || fallback.randomSeed, saved.difficulty);
-    }
+    const exact = PRESET_STAGES.find((p) => p.id === saved.selectedPresetId);
+    const stage = exact ?? PRESET_STAGES[0];
+    const selectedPresetId = exact ? exact.id : PRESET_STAGES[0].id;
+    const chains = exact ? saved.chains : [];
+    const maxPhase = Math.max(0, (stage.phases?.length ?? 1) - 1);
+    const phaseIndex = exact
+      ? Math.max(0, Math.min(maxPhase, saved.phaseIndex ?? 0))
+      : 0;
 
     return {
-      mode: saved.mode,
       selectedPresetId,
-      randomSeed: saved.randomSeed || fallback.randomSeed,
-      difficulty: saved.difficulty,
+      phaseIndex,
       stage,
       chains,
       defaultDesignSpeed: saved.defaultDesignSpeed ?? fallback.defaultDesignSpeed,
@@ -139,12 +124,9 @@ const EMPTY_ALIGNMENT: AlignmentResult = {
 export const App: React.FC = () => {
   const initial = useMemo(() => loadInitialWorkspace(), []);
 
-  const [mode, setMode] = useState<'preset' | 'random'>(initial.mode);
   const [selectedPresetId, setSelectedPresetId] = useState<string>(initial.selectedPresetId);
-  const [randomSeed, setRandomSeed] = useState<string>(initial.randomSeed);
-  const [difficulty, setDifficulty] = useState<DifficultyLevel>(initial.difficulty);
   const [stage, setStage] = useState<StageDefinition>(initial.stage);
-  const [phaseIndex, setPhaseIndex] = useState<number>(0);
+  const [phaseIndex, setPhaseIndex] = useState<number>(initial.phaseIndex);
 
   const currentPhase = stage.phases?.[phaseIndex] ?? null;
   const effectiveStage = useMemo<StageDefinition>(() => {
@@ -222,10 +204,11 @@ export const App: React.FC = () => {
     try {
       const payload = serializeWorkspaceAutosave({
         version: 1,
-        mode,
+        mode: 'preset',
         selectedPresetId,
-        randomSeed,
-        difficulty,
+        randomSeed: '',
+        difficulty: 'normal',
+        phaseIndex,
         chains,
         defaultDesignSpeed,
         defaultLaneSpec,
@@ -237,10 +220,8 @@ export const App: React.FC = () => {
       // ストレージ容量超過やプライベートモード時は無視
     }
   }, [
-    mode,
     selectedPresetId,
-    randomSeed,
-    difficulty,
+    phaseIndex,
     chains,
     defaultDesignSpeed,
     defaultLaneSpec,
@@ -255,7 +236,7 @@ export const App: React.FC = () => {
   }, []);
 
   const showTutorialBar =
-    viewMode === '2d' && mode === 'preset' && stage.id === PRESET_STAGES[0].id && !tutorialDismissed;
+    viewMode === '2d' && stage.id === PRESET_STAGES[0].id && !tutorialDismissed;
 
   // 地図の 16:9 アスペクト比に左カラム幅をぴったり合わせ、左右空白をゼロにして右説明欄を最大化
   const workspaceStyle = useMemo<React.CSSProperties | undefined>(() => {
@@ -404,32 +385,9 @@ export const App: React.FC = () => {
   const handleSelectPreset = (stageId: string) => {
     const found = PRESET_STAGES.find((p) => p.id === stageId);
     if (!found) return;
-    setMode('preset');
     setSelectedPresetId(stageId);
     resetDesignState(found);
     setStatusMessage(`「${found.name}」を読み込みました`);
-  };
-
-  const handleSwitchToRandom = () => {
-    setMode('random');
-    const generated = generateRandomStage(randomSeed, difficulty);
-    resetDesignState(generated);
-    setStatusMessage(`ランダム峠を生成しました（${generated.seed}）`);
-  };
-
-  const handleGenerateRandom = () => {
-    const generated = generateRandomStage(randomSeed, difficulty);
-    resetDesignState(generated);
-    setStatusMessage(`ランダム峠を生成しました（${generated.seed}）`);
-  };
-
-  const handleCopySeed = async () => {
-    try {
-      await navigator.clipboard.writeText(randomSeed);
-      setStatusMessage(`シードをコピーしました: ${randomSeed}`);
-    } catch {
-      setStatusMessage(`シード: ${randomSeed}`);
-    }
   };
 
   const handleCommitSegment = (
@@ -669,6 +627,8 @@ export const App: React.FC = () => {
     commitChains(locked);
     const nextIdx = phaseIndex + 1;
     setPhaseIndex(nextIdx);
+    setUndoStack([]);
+    setRedoStack([]);
     setShowConstructionModal(false);
     setActiveAnchor(null);
     setSelectedSegmentIndices([]);
@@ -764,10 +724,9 @@ export const App: React.FC = () => {
     }
     const text = exportDesignJson({
       version: 1,
-      mode,
+      mode: 'preset',
       stageId: stage.id,
       seed: stage.seed,
-      difficulty: mode === 'random' ? difficulty : undefined,
       ips: targetChain.nodes,
       segments: targetChain.segments.map((s) => ({
         segmentIndex: s.segmentIndex,
@@ -775,6 +734,13 @@ export const App: React.FC = () => {
         structureType: s.structureType,
         ...(s.curveMode ? { curveMode: s.curveMode } : {}),
         ...(s.gradeMode ? { gradeMode: s.gradeMode } : {}),
+        ...(s.designSpeedKmh !== undefined ? { designSpeedKmh: s.designSpeedKmh } : {}),
+        ...(s.oneWayReversed !== undefined ? { oneWayReversed: s.oneWayReversed } : {}),
+        ...(s.isExisting !== undefined ? { isExisting: s.isExisting } : {}),
+        ...(s.existingLaneSpec !== undefined ? { existingLaneSpec: s.existingLaneSpec } : {}),
+        ...(s.existingStructureType !== undefined
+          ? { existingStructureType: s.existingStructureType }
+          : {}),
         ...(s.geometry
           ? {
               geometry: {
@@ -802,21 +768,10 @@ export const App: React.FC = () => {
       return;
     }
     const data = res.data;
-    let nextStage: StageDefinition;
-    if (data.mode === 'preset') {
-      const found = PRESET_STAGES.find((p) => p.id === data.stageId) ?? PRESET_STAGES[0];
-      setMode('preset');
-      setSelectedPresetId(found.id);
-      setStage(found);
-      nextStage = found;
-    } else {
-      const diff = data.difficulty ?? 'normal';
-      setMode('random');
-      setRandomSeed(data.seed);
-      setDifficulty(diff);
-      nextStage = generateRandomStage(data.seed, diff);
-      setStage(nextStage);
-    }
+    const found = PRESET_STAGES.find((p) => p.id === data.stageId) ?? PRESET_STAGES[0];
+    setSelectedPresetId(found.id);
+    setStage(found);
+    const nextStage: StageDefinition = found;
     const loadedNodes = data.ips.map((p) => ({ ...p }));
     const nextEndpoints = getStageEndpoints(nextStage);
     // geometry がない旧形式JSONでも滑らかな緩和曲線を自動再構築する
@@ -923,11 +878,8 @@ export const App: React.FC = () => {
   return (
     <div className="app-shell">
       <Toolbar
-        mode={mode}
         presets={PRESET_STAGES}
         selectedPresetId={selectedPresetId}
-        randomSeed={randomSeed}
-        difficulty={difficulty}
         showContours={showContours}
         showSlope={showSlope}
         showDetailTable={showDetailTable}
@@ -935,11 +887,6 @@ export const App: React.FC = () => {
         canUndo={undoStack.length > 0}
         canRedo={redoStack.length > 0}
         onSelectPreset={handleSelectPreset}
-        onSwitchToRandom={handleSwitchToRandom}
-        onChangeSeed={setRandomSeed}
-        onChangeDifficulty={setDifficulty}
-        onGenerateRandom={handleGenerateRandom}
-        onCopySeed={handleCopySeed}
         onExportJson={handleExportJson}
         onImportJson={handleImportJson}
         onToggleContours={() => setShowContours((v) => !v)}
@@ -1053,7 +1000,16 @@ export const App: React.FC = () => {
                     : selectedSegmentIndices
                   : []
               }
-              highlightedSegmentIndex={highlightedViolation?.segmentIndex ?? null}
+              highlightedSegmentIndex={
+                displayChain &&
+                highlightedViolation &&
+                highlightedViolation.segmentIndex !== null &&
+                (!highlightedViolation.chainId || highlightedViolation.chainId === displayChain.id)
+                  ? isProfileReversed
+                    ? displayChain.segments.length - 1 - highlightedViolation.segmentIndex
+                    : highlightedViolation.segmentIndex
+                  : null
+              }
               splitMarkerStationM={splitMarkerStationM}
               onSelectSegment={handleSelectProfileSegment}
             />
@@ -1092,6 +1048,25 @@ export const App: React.FC = () => {
               onResetNodeTangent={(chainId, nodeId) =>
                 handleRotateNodeTangent(chainId, nodeId, undefined)
               }
+              onStartBranchFromNode={(cid, nid) => {
+                const chain = chains.find((c) => c.id === cid);
+                if (!chain) return;
+                const idx = chain.nodes.findIndex((n) => n.id === nid);
+                if (idx <= 0 || idx >= chain.nodes.length - 1) return;
+                const node = chain.nodes[idx];
+                const tan = getNodeTangentInChain(chain, idx);
+                setActiveAnchor({
+                  x: node.x,
+                  y: node.y,
+                  tangentX: tan?.x ?? null,
+                  tangentY: tan?.y ?? null,
+                  elevationOffsetM: node.elevationOffsetM,
+                  chainId: cid,
+                  endpoint: 'branch',
+                });
+                setSelectedSegmentIndices([]);
+                setStatusMessage(`${node.label} から分岐を開始します`);
+              }}
             />
           </aside>
         </main>
@@ -1161,20 +1136,22 @@ export const App: React.FC = () => {
           <DetailTablePanel
             breakdowns={evaluation.segmentBreakdowns}
             selectedSegmentIndex={selectedSegmentIndices[0] ?? null}
-            onSelectSegment={(segIdx) => {
-              if (connectedChain) {
-                const rawChain = chains.find((c) => c.id === connectedChain.id);
-                const isReversed =
-                  rawChain &&
-                  rawChain.nodes.length >= 2 &&
-                  rawChain.nodes[0].x > rawChain.nodes[rawChain.nodes.length - 1].x;
-                const actualIdx = isReversed
-                  ? rawChain.segments.length - 1 - segIdx
-                  : segIdx;
-                applySegmentSelection(connectedChain.id, actualIdx, 'single');
-              } else {
-                handleSelectProfileSegment(segIdx, 'single');
+            onSelectSegment={(segIdx, chainId) => {
+              const targetId = chainId ?? connectedChain?.id;
+              if (targetId) {
+                const rawChain = chains.find((c) => c.id === targetId);
+                if (rawChain) {
+                  const isReversed =
+                    rawChain.nodes.length >= 2 &&
+                    rawChain.nodes[0].x > rawChain.nodes[rawChain.nodes.length - 1].x;
+                  const actualIdx = isReversed
+                    ? rawChain.segments.length - 1 - segIdx
+                    : segIdx;
+                  applySegmentSelection(targetId, actualIdx, 'single');
+                  return;
+                }
               }
+              handleSelectProfileSegment(segIdx, 'single');
             }}
           />
         </div>

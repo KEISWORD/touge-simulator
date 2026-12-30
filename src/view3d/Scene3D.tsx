@@ -14,6 +14,7 @@ import {
   findConnectedPairChain,
   type StageEndpoints,
 } from '../core/draftNetwork';
+import { sampleTerrain } from '../core/terrain';
 import type {
   AlignmentResult,
   RoadChain,
@@ -22,7 +23,14 @@ import type {
   TerrainGrid,
   VehicleType,
 } from '../core/types';
-import { buildRoadsGroup, collectRoadFootprints, collectTunnelPortals } from './roadMesh';
+import {
+  buildRoadsGroup,
+  collectRoadFootprints,
+  collectTunnelPortals,
+  detectJunctions3D,
+  evaluateJunctionSurfaceElevation,
+  type Junction3D,
+} from './roadMesh';
 import {
   buildTerrainBase,
   buildTerrainMesh,
@@ -34,6 +42,7 @@ import {
   buildDriveProfile,
   buildTrafficRoster,
   createVehicleMesh,
+  getAllowedDirections,
   sampleDriveState,
   stepTrafficCars,
   type DriveDirection,
@@ -47,6 +56,7 @@ export type DriveRouteId = 'general' | 'expressway';
 
 interface DriveRouteOption {
   id: DriveRouteId;
+  chainId: string;
   label: string;
   alignment: AlignmentResult;
   segments: SegmentConfig[];
@@ -68,31 +78,42 @@ interface RenderCar {
 }
 
 function disposeObject3D(obj: THREE.Object3D): void {
+  const geometries = new Set<THREE.BufferGeometry>();
+  const materials = new Set<THREE.Material>();
+  const textures = new Set<THREE.Texture>();
+
   obj.traverse((child) => {
     const mesh = child as THREE.Mesh;
     if (mesh.geometry) {
-      mesh.geometry.dispose();
+      geometries.add(mesh.geometry);
     }
     if (mesh.material) {
-      if (Array.isArray(mesh.material)) {
-        mesh.material.forEach((m) => m.dispose());
-      } else {
-        mesh.material.dispose();
+      const list = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const m of list) {
+        materials.add(m);
+        const std = m as THREE.MeshStandardMaterial;
+        if (std.map) textures.add(std.map);
       }
     }
   });
+
+  geometries.forEach((g) => g.dispose());
+  textures.forEach((t) => t.dispose());
+  materials.forEach((m) => m.dispose());
 }
 
 function placeVehicleOnState(
   mesh: THREE.Group,
   terrain: TerrainGrid,
   state: SampledDriveState,
+  junctions: Junction3D[],
 ): void {
   const leftX = state.tangentY;
   const leftZ = -state.tangentX;
   const wx = state.x + leftX * state.laneOffsetM;
   const wy = state.y + leftZ * state.laneOffsetM;
-  const pos = worldToScene(terrain, wx, wy, state.elevationM + VIEW3D_PARAMS.roadSurfaceLiftM);
+  const roadElev = evaluateJunctionSurfaceElevation(wx, wy, state.elevationM, junctions);
+  const pos = worldToScene(terrain, wx, wy, roadElev + VIEW3D_PARAMS.roadSurfaceLiftM);
   mesh.position.copy(pos);
 
   const yaw = Math.atan2(state.tangentX, state.tangentY);
@@ -102,8 +123,7 @@ function placeVehicleOnState(
   mesh.rotateX(pitch);
 }
 
-const MINIMAP_W = 240;
-const MINIMAP_H = 135;
+const MINIMAP_LONG_EDGE = 240;
 const MINIMAP_SCALE = 2;
 
 function minimapHypsometricRgb(t: number): [number, number, number] {
@@ -137,6 +157,32 @@ export const Scene3D: React.FC<Scene3DProps> = ({
   const minimapCanvasRef = useRef<HTMLCanvasElement>(null);
   const minimapBaseRef = useRef<HTMLCanvasElement | null>(null);
 
+  // マップ実アスペクト比に合わせたミニマップ表示サイズ（縦長マップの歪み・矢印角度ズレ防止）
+  const minimapSize = useMemo(() => {
+    const ratio = terrain.widthM / Math.max(1, terrain.heightM);
+    if (ratio >= 1) {
+      return {
+        w: MINIMAP_LONG_EDGE,
+        h: Math.max(96, Math.round(MINIMAP_LONG_EDGE / ratio)),
+      };
+    }
+    return {
+      w: Math.max(96, Math.round(MINIMAP_LONG_EDGE * ratio)),
+      h: MINIMAP_LONG_EDGE,
+    };
+  }, [terrain.widthM, terrain.heightM]);
+
+  // 全チェーンのアライメント結果を1回だけ計算して各ビルダー・ミニマップで共有
+  const alignmentCache = useMemo(() => {
+    const cache = new Map<string, AlignmentResult>();
+    for (const chain of chains) {
+      if (chain.nodes.length >= 2 && chain.segments.length >= 1) {
+        cache.set(chain.id, computeChainAlignment(chain, terrain));
+      }
+    }
+    return cache;
+  }, [chains, terrain]);
+
   const driveRoutes = useMemo<DriveRouteOption[]>(() => {
     const routes: DriveRouteOption[] = [];
     const generalTarget =
@@ -150,10 +196,12 @@ export const Scene3D: React.FC<Scene3DProps> = ({
       null;
 
     if (generalTarget) {
-      const al = computeChainAlignment(generalTarget, terrain);
+      const al =
+        alignmentCache.get(generalTarget.id) ?? computeChainAlignment(generalTarget, terrain);
       if (al.samples.length >= 2) {
         routes.push({
           id: 'general',
+          chainId: generalTarget.id,
           label: '一般道',
           alignment: al,
           segments: generalTarget.segments,
@@ -176,10 +224,12 @@ export const Scene3D: React.FC<Scene3DProps> = ({
         ) ??
         null;
       if (expTarget) {
-        const al = computeChainAlignment(expTarget, terrain);
+        const al =
+          alignmentCache.get(expTarget.id) ?? computeChainAlignment(expTarget, terrain);
         if (al.samples.length >= 2) {
           routes.push({
             id: 'expressway',
+            chainId: expTarget.id,
             label: '高速道路',
             alignment: al,
             segments: expTarget.segments,
@@ -191,10 +241,12 @@ export const Scene3D: React.FC<Scene3DProps> = ({
     if (routes.length === 0) {
       const anyChain = chains.find((c) => c.segments.length > 0) ?? null;
       if (anyChain) {
-        const al = computeChainAlignment(anyChain, terrain);
+        const al =
+          alignmentCache.get(anyChain.id) ?? computeChainAlignment(anyChain, terrain);
         if (al.samples.length >= 2) {
           routes.push({
             id: 'general',
+            chainId: anyChain.id,
             label: '一般道',
             alignment: al,
             segments: anyChain.segments,
@@ -204,7 +256,7 @@ export const Scene3D: React.FC<Scene3DProps> = ({
     }
 
     return routes;
-  }, [primaryChain, chains, endpoints, terrain]);
+  }, [primaryChain, chains, endpoints, terrain, alignmentCache]);
 
   const [selectedRouteId, setSelectedRouteId] = useState<DriveRouteId>('general');
 
@@ -240,7 +292,22 @@ export const Scene3D: React.FC<Scene3DProps> = ({
   const [direction, setDirection] = useState<DriveDirection>('forward');
   const [playing, setPlaying] = useState(true);
   const [speedMultiplier, setSpeedMultiplier] = useState<1 | 2 | 4>(1);
-  const showGeology3D = false;
+  const activeRouteIdRef = useRef<string>(driveSource?.chainId ?? '');
+
+  useEffect(() => {
+    activeRouteIdRef.current = driveSource?.chainId ?? '';
+  }, [driveSource]);
+
+  const allowedDirections = useMemo<DriveDirection[]>(
+    () => (driveSource ? getAllowedDirections(driveSource.segments) : ['forward', 'reverse']),
+    [driveSource],
+  );
+
+  useEffect(() => {
+    if (!allowedDirections.includes(direction)) {
+      setDirection(allowedDirections[0]);
+    }
+  }, [allowedDirections, direction]);
 
   const [hudState, setHudState] = useState<{
     speedKmh: number;
@@ -318,20 +385,24 @@ export const Scene3D: React.FC<Scene3DProps> = ({
     simRef.current.elapsedSec = 0;
   }, [cockpitProfile, vehicleType, direction]);
 
-  // 地形掘削・オブジェクト除外用の道路フットプリント＆トンネル坑口開口
+  // 地形掘削・オブジェクト除外用の道路フットプリント＆トンネル坑口開口＆交差点
   const roadFootprints = useMemo(
-    () => collectRoadFootprints(chains, terrain, endpoints),
-    [chains, terrain, endpoints],
+    () => collectRoadFootprints(chains, terrain, endpoints, alignmentCache),
+    [chains, terrain, endpoints, alignmentCache],
   );
   const tunnelPortals = useMemo(
-    () => collectTunnelPortals(chains, terrain),
-    [chains, terrain],
+    () => collectTunnelPortals(chains, terrain, alignmentCache),
+    [chains, terrain, alignmentCache],
+  );
+  const junctions = useMemo(
+    () => detectJunctions3D(chains, terrain, alignmentCache, endpoints),
+    [chains, terrain, alignmentCache, endpoints],
   );
 
   // ミニマップ背景（標高色・全道路・走行中ルート・端点・北方位）をオフスクリーンにキャッシュ
   useEffect(() => {
-    const cw = MINIMAP_W * MINIMAP_SCALE;
-    const ch = MINIMAP_H * MINIMAP_SCALE;
+    const cw = minimapSize.w * MINIMAP_SCALE;
+    const ch = minimapSize.h * MINIMAP_SCALE;
     const base = document.createElement('canvas');
     base.width = cw;
     base.height = ch;
@@ -347,13 +418,20 @@ export const Scene3D: React.FC<Scene3DProps> = ({
       const img = octx.createImageData(terrain.cols, terrain.rows);
       const span = Math.max(1, terrain.maxElevationM - terrain.minElevationM);
       for (let i = 0; i < terrain.elevation.length; i++) {
-        const t = (terrain.elevation[i] - terrain.minElevationM) / span;
-        const [r, g, b] = minimapHypsometricRgb(t);
         const idx = i * 4;
-        img.data[idx] = r;
-        img.data[idx + 1] = g;
-        img.data[idx + 2] = b;
-        img.data[idx + 3] = 255;
+        if (terrain.isSea && terrain.isSea[i] === 1) {
+          img.data[idx] = 112;
+          img.data[idx + 1] = 178;
+          img.data[idx + 2] = 224;
+          img.data[idx + 3] = 255;
+        } else {
+          const t = (terrain.elevation[i] - terrain.minElevationM) / span;
+          const [r, g, b] = minimapHypsometricRgb(t);
+          img.data[idx] = r;
+          img.data[idx + 1] = g;
+          img.data[idx + 2] = b;
+          img.data[idx + 3] = 255;
+        }
       }
       octx.putImageData(img, 0, 0);
       ctx.imageSmoothingEnabled = true;
@@ -395,8 +473,8 @@ export const Scene3D: React.FC<Scene3DProps> = ({
     // 3. 全設計チェーン
     for (const chain of chains) {
       if (chain.nodes.length < 2) continue;
-      const al = computeChainAlignment(chain, terrain);
-      if (al.samples.length < 2) continue;
+      const al = alignmentCache.get(chain.id);
+      if (!al || al.samples.length < 2) continue;
       const isExp = chain.segments.some((s) => LANE_SPECS[s.laneSpec].isExpressway);
       ctx.beginPath();
       ctx.moveTo(al.samples[0].x * sx, al.samples[0].y * sy);
@@ -463,20 +541,26 @@ export const Scene3D: React.FC<Scene3DProps> = ({
     ctx.fillText('↑N', cw - 26, 19);
 
     minimapBaseRef.current = base;
-  }, [terrain, endpoints, chains, driveSource]);
+  }, [terrain, endpoints, chains, driveSource, alignmentCache, minimapSize]);
 
   // Three.js シーン初期化・描画ループ
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
 
+    const maxDim = Math.max(terrain.widthM, terrain.heightM);
     const scene = new THREE.Scene();
     scene.background = new THREE.Color('#c9e4ff');
-    scene.fog = new THREE.FogExp2('#c9e4ff', 0.0002);
+    scene.fog = new THREE.FogExp2('#c9e4ff', Math.min(0.0002, 0.45 / maxDim));
 
     const width = Math.max(300, container.clientWidth);
     const height = Math.max(240, container.clientHeight);
-    const camera = new THREE.PerspectiveCamera(56, width / height, 0.5, 9000);
+    const camera = new THREE.PerspectiveCamera(
+      56,
+      width / height,
+      0.5,
+      Math.max(12000, maxDim * 3.0),
+    );
     const midElev = (terrain.minElevationM + terrain.maxElevationM) * 0.5;
     camera.position.set(0, midElev + terrain.widthM * 0.36, terrain.heightM * 0.7);
 
@@ -512,40 +596,43 @@ export const Scene3D: React.FC<Scene3DProps> = ({
     scene.add(sunLight);
 
     // 静的オブジェクト生成（細分化＋切土掘削＋トンネル坑口開口地形、道沿いの木・家を完全除外）
-    const terrainMesh = buildTerrainMesh(terrain, showGeology3D, roadFootprints, tunnelPortals);
+    const terrainMesh = buildTerrainMesh(terrain, false, roadFootprints, tunnelPortals);
     const terrainBase = buildTerrainBase(terrain);
     const treesGroup = buildTreesGroup(terrain, roadFootprints, endpoints);
     const townsGroup = buildTownLandmarks(terrain, endpoints, roadFootprints);
-    const roadsGroup = buildRoadsGroup(chains, terrain, endpoints);
+    const roadsGroup = buildRoadsGroup(chains, terrain, endpoints, alignmentCache);
     scene.add(terrainMesh, terrainBase, treesGroup, townsGroup, roadsGroup);
 
-    // ステージ需要・必須車種に応じた往復車両群（一般道・高速道路の各ルート別に配置）
-    const routeRenderCars = new Map<DriveRouteId, RenderCar[]>();
+    // ステージ需要・必須車種に応じた往復車両群（本線以外のバイパス・分岐チェーンにも配置し、一方通行は単方向のみ）
+    const routeRenderCars = new Map<string, RenderCar[]>();
     const carColors = ['#ef4444', '#2563eb', '#f59e0b', '#10b981', '#ffffff', '#6366f1'];
-    const roster = buildTrafficRoster(stage);
-    for (const route of driveRoutes) {
+    const trafficChains = chains.filter((c) => {
+      const al = alignmentCache.get(c.id);
+      return al && al.samples.length >= 2 && c.segments.length >= 1;
+    });
+    for (const tc of trafficChains) {
+      const al = alignmentCache.get(tc.id)!;
+      const dirs = getAllowedDirections(tc.segments);
+      const roster = buildTrafficRoster(stage, dirs);
       const fwdProfiles = new Map<VehicleType, DriveProfile>();
       const revProfiles = new Map<VehicleType, DriveProfile>();
       for (const vt of VEHICLE_ORDER) {
-        fwdProfiles.set(
-          vt,
-          buildDriveProfile(route.alignment, route.segments, vt, 'forward'),
-        );
-        revProfiles.set(
-          vt,
-          buildDriveProfile(route.alignment, route.segments, vt, 'reverse'),
-        );
+        if (dirs.includes('forward')) {
+          fwdProfiles.set(vt, buildDriveProfile(al, tc.segments, vt, 'forward'));
+        }
+        if (dirs.includes('reverse')) {
+          revProfiles.set(vt, buildDriveProfile(al, tc.segments, vt, 'reverse'));
+        }
       }
 
       const list: RenderCar[] = [];
       const count = roster.length;
       roster.forEach((entry, i) => {
-        const prof = (
+        const prof =
           entry.direction === 'forward'
             ? fwdProfiles.get(entry.vehicleType)
-            : revProfiles.get(entry.vehicleType)
-        )!;
-        if (prof.totalLengthM <= 1) return;
+            : revProfiles.get(entry.vehicleType);
+        if (!prof || prof.totalLengthM <= 1) return;
         const initDist = (prof.totalLengthM * (i + 0.5)) / count;
         const initSt = sampleDriveState(prof, initDist);
         const mesh = createVehicleMesh(entry.vehicleType, carColors[i % carColors.length]);
@@ -553,7 +640,7 @@ export const Scene3D: React.FC<Scene3DProps> = ({
         list.push({
           mesh,
           state: {
-            id: `npc-${route.id}-${i}`,
+            id: `npc-${tc.id}-${i}`,
             vehicleType: entry.vehicleType,
             direction: entry.direction,
             profile: prof,
@@ -563,7 +650,7 @@ export const Scene3D: React.FC<Scene3DProps> = ({
           },
         });
       });
-      routeRenderCars.set(route.id, list);
+      routeRenderCars.set(tc.id, list);
     }
 
     // ウィンドウリサイズ対応
@@ -591,11 +678,11 @@ export const Scene3D: React.FC<Scene3DProps> = ({
       const playerCar = playerCarRef.current;
 
       const prevPlayerDist = playerCar?.distanceM ?? 0;
-      const activeRouteId = driveSource?.id ?? 'general';
+      const activeChainId = activeRouteIdRef.current;
       if (effDt > 0) {
-        for (const [rId, list] of routeRenderCars.entries()) {
+        for (const [cId, list] of routeRenderCars.entries()) {
           const activeCars: TrafficCarState[] = list.map((rc) => rc.state);
-          if (sim.cameraMode === 'cockpit' && playerCar && rId === activeRouteId) {
+          if (sim.cameraMode === 'cockpit' && playerCar && cId === activeChainId) {
             activeCars.push(playerCar);
           }
           stepTrafficCars(activeCars, effDt);
@@ -603,18 +690,18 @@ export const Scene3D: React.FC<Scene3DProps> = ({
         if (
           sim.cameraMode === 'cockpit' &&
           playerCar &&
-          !routeRenderCars.has(activeRouteId)
+          !routeRenderCars.has(activeChainId)
         ) {
           stepTrafficCars([playerCar], effDt);
         }
       }
 
-      // NPC 車両メッシュの位置更新
+      // NPC 車両メッシュの位置更新（坂道交差点の傾斜平面高さを反映）
       for (const list of routeRenderCars.values()) {
         for (const rc of list) {
           const st = sampleDriveState(rc.state.profile, rc.state.distanceM);
           if (st) {
-            placeVehicleOnState(rc.mesh, terrain, st);
+            placeVehicleOnState(rc.mesh, terrain, st, junctions);
           }
         }
       }
@@ -631,10 +718,12 @@ export const Scene3D: React.FC<Scene3DProps> = ({
 
         const st = sampleDriveState(playerCar.profile, playerCar.distanceM);
         if (st) {
+          const lookAheadM = 26;
+          const remaining = playerCar.profile.totalLengthM - playerCar.distanceM;
           const lookAheadSt =
             sampleDriveState(
               playerCar.profile,
-              Math.min(playerCar.profile.totalLengthM, playerCar.distanceM + 26),
+              Math.min(playerCar.profile.totalLengthM, playerCar.distanceM + lookAheadM),
             ) ?? st;
 
           const eyeH = VIEW3D_PARAMS.cockpitEyeHeightM[playerCar.vehicleType];
@@ -642,22 +731,34 @@ export const Scene3D: React.FC<Scene3DProps> = ({
           const leftZ = -st.tangentX;
           const camWX = st.x + leftX * st.laneOffsetM;
           const camWY = st.y + leftZ * st.laneOffsetM;
+          const camElev = evaluateJunctionSurfaceElevation(
+            camWX,
+            camWY,
+            st.elevationM,
+            junctions,
+          );
           const camPos = worldToScene(
             terrain,
             camWX,
             camWY,
-            st.elevationM + VIEW3D_PARAMS.roadSurfaceLiftM + eyeH,
+            camElev + VIEW3D_PARAMS.roadSurfaceLiftM + eyeH,
           );
 
+          // 終点直前は最終接線方向へ視線を外挿し、カメラが真下を向くのを防ぐ
+          const extra = remaining < lookAheadM ? lookAheadM - remaining : 0;
           const laLeftX = lookAheadSt.tangentY;
           const laLeftZ = -lookAheadSt.tangentX;
-          const laWX = lookAheadSt.x + laLeftX * lookAheadSt.laneOffsetM;
-          const laWY = lookAheadSt.y + laLeftZ * lookAheadSt.laneOffsetM;
+          const laWX =
+            lookAheadSt.x + laLeftX * lookAheadSt.laneOffsetM + lookAheadSt.tangentX * extra;
+          const laWY =
+            lookAheadSt.y + laLeftZ * lookAheadSt.laneOffsetM + lookAheadSt.tangentY * extra;
+          const laBaseElev = lookAheadSt.elevationM + (lookAheadSt.gradePct / 100) * extra;
+          const laElev = evaluateJunctionSurfaceElevation(laWX, laWY, laBaseElev, junctions);
           const lookPos = worldToScene(
             terrain,
             laWX,
             laWY,
-            lookAheadSt.elevationM + VIEW3D_PARAMS.roadSurfaceLiftM + eyeH * 0.72,
+            laElev + VIEW3D_PARAMS.roadSurfaceLiftM + eyeH * 0.72,
           );
 
           camera.position.copy(camPos);
@@ -676,7 +777,10 @@ export const Scene3D: React.FC<Scene3DProps> = ({
 
               const mx = (st.x / terrain.widthM) * cw;
               const my = (st.y / terrain.heightM) * ch;
-              const ang = Math.atan2(st.tangentY, st.tangentX);
+              const ang = Math.atan2(
+                (st.tangentY / terrain.heightM) * ch,
+                (st.tangentX / terrain.widthM) * cw,
+              );
 
               // 外輪
               mctx.beginPath();
@@ -725,6 +829,18 @@ export const Scene3D: React.FC<Scene3DProps> = ({
       } else {
         controls.enabled = true;
         controls.update();
+        // 空視点カメラの地形潜り防止
+        const camWX = camera.position.x + terrain.widthM / 2;
+        const camWY = camera.position.z + terrain.heightM / 2;
+        const clampedX = Math.max(0, Math.min(terrain.widthM, camWX));
+        const clampedY = Math.max(0, Math.min(terrain.heightM, camWY));
+        const groundAtCam = sampleTerrain(terrain, clampedX, clampedY).elevationM;
+        if (camera.position.y < groundAtCam + 6) {
+          camera.position.y = groundAtCam + 6;
+        }
+        if (controls.target.y < terrain.minElevationM - 20) {
+          controls.target.y = terrain.minElevationM - 20;
+        }
       }
 
       renderer.render(scene, camera);
@@ -739,7 +855,7 @@ export const Scene3D: React.FC<Scene3DProps> = ({
       disposeObject3D(scene);
       renderer.dispose();
     };
-  }, [stage, terrain, endpoints, chains, driveRoutes, driveSource, roadFootprints, tunnelPortals, showGeology3D]);
+  }, [stage, terrain, endpoints, chains, alignmentCache, roadFootprints, tunnelPortals, junctions]);
 
   const handleSeek = (val: number) => {
     const pc = playerCarRef.current;
@@ -749,6 +865,21 @@ export const Scene3D: React.FC<Scene3DProps> = ({
     if (st) pc.currentSpeedKmh = st.speedKmh;
     if (pc.profile.totalLengthM > 0) {
       simRef.current.elapsedSec = pc.profile.estimatedTimeSec * (val / pc.profile.totalLengthM);
+    }
+    if (st) {
+      const speedRatio = st.speedKmh > 0.1 ? pc.currentSpeedKmh / st.speedKmh : 1;
+      setHudState({
+        speedKmh: pc.currentSpeedKmh,
+        gradePct: st.gradePct,
+        lateralG: st.lateralG * speedRatio * speedRatio,
+        distanceM: pc.distanceM,
+        totalLengthM: pc.profile.totalLengthM,
+        elapsedSec: simRef.current.elapsedSec,
+        structureLabel: STRUCTURE_PARAMS.labels[st.structureType],
+        laneLabel: LANE_SPECS[st.laneSpec].shortLabel,
+        geologyLabel: GEOLOGY_PARAMS[st.geology].shortLabel,
+        isFollowing: pc.isFollowing,
+      });
     }
   };
 
@@ -818,13 +949,15 @@ export const Scene3D: React.FC<Scene3DProps> = ({
                 </option>
               ))}
             </select>
-            <button
-              type="button"
-              className="btn-toggle"
-              onClick={() => setDirection((d) => (d === 'forward' ? 'reverse' : 'forward'))}
-            >
-              {direction === 'forward' ? 'A→B' : 'B→A'}
-            </button>
+            {allowedDirections.length > 1 && (
+              <button
+                type="button"
+                className="btn-toggle"
+                onClick={() => setDirection((d) => (d === 'forward' ? 'reverse' : 'forward'))}
+              >
+                {direction === 'forward' ? 'A→B' : 'B→A'}
+              </button>
+            )}
             <button
               type="button"
               className="btn-toggle"
@@ -861,8 +994,9 @@ export const Scene3D: React.FC<Scene3DProps> = ({
           <div className="scene3d-minimap">
             <canvas
               ref={minimapCanvasRef}
-              width={MINIMAP_W * MINIMAP_SCALE}
-              height={MINIMAP_H * MINIMAP_SCALE}
+              width={minimapSize.w * MINIMAP_SCALE}
+              height={minimapSize.h * MINIMAP_SCALE}
+              style={{ width: minimapSize.w, height: minimapSize.h }}
               className="scene3d-minimap-canvas"
             />
           </div>

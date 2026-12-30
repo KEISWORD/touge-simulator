@@ -17,6 +17,8 @@ export interface DraftConstraintCheck {
   avgGradePct: number;
   /** 仮設区間内の最大絶対勾配 (%)（判定対象勾配） */
   checkedMaxGradePct: number;
+  /** 海上を通過する場合の注意メッセージ */
+  seaWarning?: string;
 }
 
 /**
@@ -53,6 +55,11 @@ export function checkDraftPlacementConstraints(params: {
   // 途中の地形起伏による局所急勾配や切盛超過は、敷設後に警告に従って橋梁・トンネル・再設計で修正する
   const checkedMaxGradePct = Math.abs(avgGradePct);
 
+  const hasSea = pts.some((pt) => Boolean(sampleTerrain(terrain, pt.x, pt.y).isSea));
+  const seaWarning = hasSea
+    ? '海上を通過しています（敷設後に橋梁または海底トンネルへ変更してください）'
+    : undefined;
+
   const speedSpec = DESIGN_SPEED_SPECS[designSpeedId];
   if (speedSpec.speedKmh === null) {
     return {
@@ -60,6 +67,7 @@ export function checkDraftPlacementConstraints(params: {
       reasons: [],
       avgGradePct,
       checkedMaxGradePct,
+      ...(seaWarning ? { seaWarning } : {}),
     };
   }
 
@@ -97,5 +105,6 @@ export function checkDraftPlacementConstraints(params: {
     reasons,
     avgGradePct,
     checkedMaxGradePct,
+    ...(seaWarning ? { seaWarning } : {}),
   };
 }

@@ -64,15 +64,39 @@ function computeApproachTangent(dx: number, dy: number): { x: number; y: number 
   return { x: dx / len, y: dy / len };
 }
 
-function clampToMap(
+function rayToMapBoundary(
   x: number,
   y: number,
+  dx: number,
+  dy: number,
   widthM: number,
   heightM: number,
 ): { x: number; y: number } {
+  const eps = 1e-6;
+  let bestT = Infinity;
+  if (dx < -eps) {
+    const t = -x / dx;
+    if (t > 0 && t < bestT) bestT = t;
+  } else if (dx > eps) {
+    const t = (widthM - x) / dx;
+    if (t > 0 && t < bestT) bestT = t;
+  }
+  if (dy < -eps) {
+    const t = -y / dy;
+    if (t > 0 && t < bestT) bestT = t;
+  } else if (dy > eps) {
+    const t = (heightM - y) / dy;
+    if (t > 0 && t < bestT) bestT = t;
+  }
+  if (!Number.isFinite(bestT)) {
+    return {
+      x: Math.max(0, Math.min(widthM, Math.round(x))),
+      y: Math.max(0, Math.min(heightM, Math.round(y))),
+    };
+  }
   return {
-    x: Math.max(20, Math.min(widthM - 20, x)),
-    y: Math.max(20, Math.min(heightM - 20, y)),
+    x: Math.max(0, Math.min(widthM, Math.round(x + dx * bestT))),
+    y: Math.max(0, Math.min(heightM, Math.round(y + dy * bestT))),
   };
 }
 
@@ -88,17 +112,20 @@ export function getStageEndpoints(stage: StageDefinition, phaseIndex = 0): Stage
   );
   const endTangent = computeApproachTangent(end.x - prevToEnd.x, end.y - prevToEnd.y);
 
-  // 南北・斜め・海沿いステージでもマップを横断したり海上へ突き抜けない長さでアプローチを生成
-  const approachLen = Math.min(240, Math.max(120, Math.min(stage.widthM, stage.heightM) * 0.08));
-  const startApproachFrom = clampToMap(
-    start.x - startTangent.x * approachLen,
-    start.y - startTangent.y * approachLen,
+  // 起点・終点から外向きにマップ境界（外周）との交点までアプローチ道路を延長する
+  const startApproachFrom = rayToMapBoundary(
+    start.x,
+    start.y,
+    -startTangent.x,
+    -startTangent.y,
     stage.widthM,
     stage.heightM,
   );
-  const endApproachTo = clampToMap(
-    end.x + endTangent.x * approachLen,
-    end.y + endTangent.y * approachLen,
+  const endApproachTo = rayToMapBoundary(
+    end.x,
+    end.y,
+    endTangent.x,
+    endTangent.y,
     stage.widthM,
     stage.heightM,
   );
@@ -116,16 +143,20 @@ export function getStageEndpoints(stage: StageDefinition, phaseIndex = 0): Stage
       start: { ...expS, fixed: true },
       end: { ...expE, fixed: true },
       startTangent: expTan,
-      startApproachFrom: clampToMap(
-        expS.x - expTan.x * approachLen,
-        expS.y - expTan.y * approachLen,
+      startApproachFrom: rayToMapBoundary(
+        expS.x,
+        expS.y,
+        -expTan.x,
+        -expTan.y,
         stage.widthM,
         stage.heightM,
       ),
       endTangent: expTan,
-      endApproachTo: clampToMap(
-        expE.x + expTan.x * approachLen,
-        expE.y + expTan.y * approachLen,
+      endApproachTo: rayToMapBoundary(
+        expE.x,
+        expE.y,
+        expTan.x,
+        expTan.y,
         stage.widthM,
         stage.heightM,
       ),

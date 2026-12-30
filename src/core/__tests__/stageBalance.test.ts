@@ -103,6 +103,28 @@ describe('アプローチ道路の陸地性・networkEvaluation海上ルール�
       for (const pt of checks) {
         expect(Boolean(sampleTerrain(terrain, pt.x, pt.y).isSea), `${stage.id} (${pt.x},${pt.y})`).toBe(false);
       }
+
+      // アプローチ端点はマップ境界上にあること
+      const boundaryPts = [
+        ep.startApproachFrom,
+        ep.endApproachTo,
+        ...(ep.expressway ? [ep.expressway.startApproachFrom, ep.expressway.endApproachTo] : []),
+      ];
+      for (const bp of boundaryPts) {
+        const onBoundary = bp.x === 0 || bp.x === stage.widthM || bp.y === 0 || bp.y === stage.heightM;
+        expect(onBoundary, `${stage.id} boundary (${bp.x},${bp.y}) vs ${stage.widthM}x${stage.heightM}`).toBe(true);
+      }
+
+      // 起点・終点はマップ端から 200m 以内にあること
+      const fixedPts = [
+        ep.start,
+        ep.end,
+        ...(ep.expressway ? [ep.expressway.start, ep.expressway.end] : []),
+      ];
+      for (const fp of fixedPts) {
+        const margin = Math.min(fp.x, stage.widthM - fp.x, fp.y, stage.heightM - fp.y);
+        expect(margin, `${stage.id} margin=${margin}m at (${fp.x},${fp.y})`).toBeLessThanOrEqual(200);
+      }
     }
   });
 
@@ -115,7 +137,7 @@ describe('アプローチ道路の陸地性・networkEvaluation海上ルール�
       id: 'oy-sea-check',
       nodes: [
         { ...ep.start, id: 's' },
-        { id: 'm1', label: 'M1', x: 2000, y: 700, radiusM: 120, elevationOffsetM: 0 },
+        { id: 'm1', label: 'M1', x: 2000, y: 400, radiusM: 120, elevationOffsetM: 0 },
         { ...ep.end, id: 'e' },
       ],
       segments: [

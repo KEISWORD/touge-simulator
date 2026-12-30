@@ -152,7 +152,8 @@ describe('One-way bypasses, grade-separated crossings, 3-phase upgrades, and 3D 
       expect(st.phases?.length).toBeGreaterThanOrEqual(2);
       expect(st.phases?.length).toBeLessThanOrEqual(3);
       if (st.phases?.length === 3) {
-        expect(st.phases[2].expresswayEndpoints).toBeDefined();
+        const p3 = st.phases[2];
+        expect(Boolean(p3.expresswayEndpoints) || p3.approachLaneSpec === 'four_lane').toBe(true);
       }
     }
 

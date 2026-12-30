@@ -317,6 +317,11 @@ export interface StagePhaseDefinition {
     end: IPNode;
     approachLaneSpec: LaneSpecId;
     targetTravelTimeMin: number;
+    /** マップ境界から高速起点・終点へ進入する実在道路の方向単位ベクトル（画面座標系 x=東+, y=南+） */
+    approachTangents?: {
+      start: { x: number; y: number };
+      end: { x: number; y: number };
+    };
   };
 }
 
@@ -346,6 +351,11 @@ export interface StageDefinition {
   budgetLimitM?: number;
   /** Initial IP nodes (start, intermediates, end) */
   initialIPs: IPNode[];
+  /** マップ境界から起点・終点へ進入する実在道路の方向単位ベクトル（画面座標系 x=東+, y=南+） */
+  approachTangents?: {
+    start: { x: number; y: number };
+    end: { x: number; y: number };
+  };
   /** Initial segment settings */
   initialSegments: SegmentConfig[];
   /** 段階的改良フェーズ定義（第1期〜第3期） */

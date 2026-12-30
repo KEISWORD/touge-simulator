@@ -91,11 +91,48 @@ function loadInitialWorkspace(): InitialWorkspaceState {
     const exact = PRESET_STAGES.find((p) => p.id === saved.selectedPresetId);
     const stage = exact ?? PRESET_STAGES[0];
     const selectedPresetId = exact ? exact.id : PRESET_STAGES[0].id;
-    const chains = exact ? saved.chains : [];
+    let chains = exact ? saved.chains : [];
     const maxPhase = Math.max(0, (stage.phases?.length ?? 1) - 1);
     const phaseIndex = exact
       ? Math.max(0, Math.min(maxPhase, saved.phaseIndex ?? 0))
       : 0;
+
+    // マップ寸法や起点終点座標が更新されていた場合、古い座標の保存ドラフトを安全に破棄する
+    if (exact && chains.length > 0) {
+      const ep = getStageEndpoints(stage, phaseIndex);
+      const isOutOfBounds = chains.some((c) =>
+        c.nodes.some(
+          (n) =>
+            !Number.isFinite(n.x) ||
+            !Number.isFinite(n.y) ||
+            n.x < 0 ||
+            n.x > stage.widthM ||
+            n.y < 0 ||
+            n.y > stage.heightM,
+        ),
+      );
+      const validAnchors = [
+        ep.start,
+        ep.end,
+        ...(ep.expressway ? [ep.expressway.start, ep.expressway.end] : []),
+      ];
+      const hasStaleEndpoint = chains.some((c) => {
+        const first = c.nodes[0];
+        const last = c.nodes[c.nodes.length - 1];
+        const isFirstFixed = first?.fixed;
+        const isLastFixed = last?.fixed;
+        if (isFirstFixed && !validAnchors.some((a) => Math.hypot(a.x - first.x, a.y - first.y) <= 15)) {
+          return true;
+        }
+        if (isLastFixed && !validAnchors.some((a) => Math.hypot(a.x - last.x, a.y - last.y) <= 15)) {
+          return true;
+        }
+        return false;
+      });
+      if (isOutOfBounds || hasStaleEndpoint) {
+        chains = [];
+      }
+    }
 
     return {
       selectedPresetId,

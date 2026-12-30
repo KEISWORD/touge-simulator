@@ -106,11 +106,12 @@ export function getStageEndpoints(stage: StageDefinition, phaseIndex = 0): Stage
   const nextFromStart = stage.initialIPs[1] ?? end;
   const prevToEnd = stage.initialIPs[stage.initialIPs.length - 2] ?? start;
 
-  const startTangent = computeApproachTangent(
-    nextFromStart.x - start.x,
-    nextFromStart.y - start.y,
-  );
-  const endTangent = computeApproachTangent(end.x - prevToEnd.x, end.y - prevToEnd.y);
+  const startTangent = stage.approachTangents?.start
+    ? computeApproachTangent(stage.approachTangents.start.x, stage.approachTangents.start.y)
+    : computeApproachTangent(nextFromStart.x - start.x, nextFromStart.y - start.y);
+  const endTangent = stage.approachTangents?.end
+    ? computeApproachTangent(stage.approachTangents.end.x, stage.approachTangents.end.y)
+    : computeApproachTangent(end.x - prevToEnd.x, end.y - prevToEnd.y);
 
   // 起点・終点から外向きにマップ境界（外周）との交点までアプローチ道路を延長する
   const startApproachFrom = rayToMapBoundary(
@@ -138,25 +139,37 @@ export function getStageEndpoints(stage: StageDefinition, phaseIndex = 0): Stage
   if (phase?.expresswayEndpoints) {
     const expS = phase.expresswayEndpoints.start;
     const expE = phase.expresswayEndpoints.end;
-    const expTan = computeApproachTangent(expE.x - expS.x, expE.y - expS.y);
+    const fallbackExpTan = computeApproachTangent(expE.x - expS.x, expE.y - expS.y);
+    const expStartTan = phase.expresswayEndpoints.approachTangents?.start
+      ? computeApproachTangent(
+          phase.expresswayEndpoints.approachTangents.start.x,
+          phase.expresswayEndpoints.approachTangents.start.y,
+        )
+      : fallbackExpTan;
+    const expEndTan = phase.expresswayEndpoints.approachTangents?.end
+      ? computeApproachTangent(
+          phase.expresswayEndpoints.approachTangents.end.x,
+          phase.expresswayEndpoints.approachTangents.end.y,
+        )
+      : fallbackExpTan;
     expressway = {
       start: { ...expS, fixed: true },
       end: { ...expE, fixed: true },
-      startTangent: expTan,
+      startTangent: expStartTan,
       startApproachFrom: rayToMapBoundary(
         expS.x,
         expS.y,
-        -expTan.x,
-        -expTan.y,
+        -expStartTan.x,
+        -expStartTan.y,
         stage.widthM,
         stage.heightM,
       ),
-      endTangent: expTan,
+      endTangent: expEndTan,
       endApproachTo: rayToMapBoundary(
         expE.x,
         expE.y,
-        expTan.x,
-        expTan.y,
+        expEndTan.x,
+        expEndTan.y,
         stage.widthM,
         stage.heightM,
       ),

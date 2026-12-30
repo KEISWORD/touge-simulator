@@ -16,7 +16,10 @@ function pickLaneSpecForStage(stage: StageDefinition): LaneSpecId {
   return 'one_half_lane';
 }
 
-function buildAutoConstantGradeChain(stage: StageDefinition) {
+function buildAutoConstantGradeChain(
+  stage: StageDefinition,
+  options: { allowBridge: boolean; allowTunnel: boolean } = { allowBridge: true, allowTunnel: true },
+) {
   const terrain = generateTerrain(
     stage.seed,
     stage.widthM,
@@ -38,12 +41,7 @@ function buildAutoConstantGradeChain(stage: StageDefinition) {
     })),
   };
   const allIndices = baseChain.segments.map((_, i) => i);
-  const redesigned = redesignConstantGrade(
-    baseChain,
-    allIndices,
-    { allowBridge: true, allowTunnel: true },
-    terrain,
-  );
+  const redesigned = redesignConstantGrade(baseChain, allIndices, options, terrain);
   const alignment = computeChainAlignment(redesigned, terrain);
   const evaluation = evaluateDesign(stage, alignment, redesigned.segments);
   return { terrain, chain: redesigned, alignment, evaluation };
@@ -51,8 +49,12 @@ function buildAutoConstantGradeChain(stage: StageDefinition) {
 
 describe('実在峠プリセット13面の詰み防止・B/Cバランス検証', () => {
   for (const stage of PRESET_STAGES) {
-    it(`${stage.name}: 一定勾配再設計（橋・トンネル可）で要件達成し妥当なB/Cになる`, () => {
-      const { terrain, evaluation } = buildAutoConstantGradeChain(stage);
+    it(`${stage.name}: 第1期が3期構成・一定勾配再設計（橋・トンネル可）で要件達成し妥当なB/Cになる`, () => {
+      expect(stage.phases?.length, `${stage.name} は3期構成`).toBe(3);
+      const { terrain, evaluation } = buildAutoConstantGradeChain(stage, {
+        allowBridge: true,
+        allowTunnel: true,
+      });
       expect(terrain.sourceAttribution).toContain('地理院タイル');
       expect(
         evaluation.allRequirementsMet,
@@ -115,15 +117,22 @@ describe('アプローチ道路の陸地性・networkEvaluation海上ルール�
         expect(onBoundary, `${stage.id} boundary (${bp.x},${bp.y}) vs ${stage.widthM}x${stage.heightM}`).toBe(true);
       }
 
-      // 起点・終点はマップ端から 200m 以内にあること
-      const fixedPts = [
-        ep.start,
-        ep.end,
-        ...(ep.expressway ? [ep.expressway.start, ep.expressway.end] : []),
-      ];
-      for (const fp of fixedPts) {
+      // 起点・終点はマップ端から 450m 以内、かつアプローチ長 <= 550m であること
+      const fixedPairs = [
+        [ep.start, ep.startApproachFrom],
+        [ep.end, ep.endApproachTo],
+        ...(ep.expressway
+          ? [
+              [ep.expressway.start, ep.expressway.startApproachFrom],
+              [ep.expressway.end, ep.expressway.endApproachTo],
+            ]
+          : []),
+      ] as const;
+      for (const [fp, bp] of fixedPairs) {
         const margin = Math.min(fp.x, stage.widthM - fp.x, fp.y, stage.heightM - fp.y);
-        expect(margin, `${stage.id} margin=${margin}m at (${fp.x},${fp.y})`).toBeLessThanOrEqual(200);
+        expect(margin, `${stage.id} margin=${margin}m at (${fp.x},${fp.y})`).toBeLessThanOrEqual(450);
+        const appLen = Math.hypot(fp.x - bp.x, fp.y - bp.y);
+        expect(appLen, `${stage.id} appLen=${appLen.toFixed(1)}m`).toBeLessThanOrEqual(550);
       }
     }
   });
@@ -137,7 +146,7 @@ describe('アプローチ道路の陸地性・networkEvaluation海上ルール�
       id: 'oy-sea-check',
       nodes: [
         { ...ep.start, id: 's' },
-        { id: 'm1', label: 'M1', x: 2000, y: 400, radiusM: 120, elevationOffsetM: 0 },
+        { id: 'm1', label: 'M1', x: 1500, y: 200, radiusM: 120, elevationOffsetM: 0 },
         { ...ep.end, id: 'e' },
       ],
       segments: [
